@@ -4,3 +4,4 @@ httpx==0.28.1
 SQLAlchemy==2.0.40
 psycopg2-binary==2.9.10
 Pillow==11.2.1
+airportsdata

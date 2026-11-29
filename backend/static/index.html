@@ -109,6 +109,16 @@ button:hover,.btn:hover{border-color:var(--accent);background:#1a3348}
 
 /* ── Leaflet overrides ── */
 .leaflet-popup-content-wrapper,.leaflet-popup-tip{background:#122238;color:#e8f0fa}
+.leaflet-tooltip.fr-tip{
+  background:rgba(13,23,39,.95);color:#e8f0fa;border:1px solid #2a3f5d;
+  border-radius:8px;padding:7px 10px;box-shadow:0 4px 14px rgba(0,0,0,.55);
+  font:12px/1.45 system-ui,sans-serif;pointer-events:none;
+}
+.leaflet-tooltip-top.fr-tip::before{border-top-color:#2a3f5d}
+.fr-tip .fr-head{display:flex;align-items:center;gap:6px;font-weight:700;font-size:13px;color:var(--accent);margin-bottom:2px}
+.fr-tip .fr-sub{color:var(--muted);font-size:11px}
+.fr-tip .fr-grid{display:grid;grid-template-columns:auto auto;gap:2px 12px;margin-top:4px;font-size:11px}
+.fr-tip .fr-grid span{color:var(--muted)}
 .leaflet-control-attribution{font-size:9px}
 
 /* ── responsive ── */
@@ -162,11 +172,12 @@ button:hover,.btn:hover{border-color:var(--accent);background:#1a3348}
         <div class="radius-row">
           <label style="white-space:nowrap">Radius</label>
           <input type="range" id="me-radius" min="10" max="500" step="10" value="50"
-                 oninput="document.getElementById('me-radius-val').textContent=this.value+' NM'">
+                 oninput="document.getElementById('me-radius-val').textContent=this.value+' NM'"
+                 onchange="refresh()">
           <span class="radius-val" id="me-radius-val">50 NM</span>
         </div>
         <div class="row" style="margin-top:4px">
-          <button onclick="fetchMyLocation()">📡 Auto-detect location</button>
+          <button onclick="fetchMyLocation(true)">📡 Auto-detect location</button>
           <button onclick="refresh()">🔄 Refresh</button>
         </div>
         <div id="my-loc-info" class="muted" style="font-size:12px;margin-top:5px"></div>
@@ -178,7 +189,8 @@ button:hover,.btn:hover{border-color:var(--accent);background:#1a3348}
         <div class="row">
           <div>
             <label>ICAO / IATA code</label>
-            <input id="airport-code-input" placeholder="e.g. VIDP, DEL, KJFK" style="text-transform:uppercase">
+            <input id="airport-code-input" placeholder="e.g. VIDP, DEL, KJFK" style="text-transform:uppercase"
+                   onkeydown="if(event.key==='Enter')fetchAirportRadar()">
           </div>
         </div>
         <div class="radius-row">
@@ -400,9 +412,23 @@ function draw(rows){
   valid.forEach(a=>{
     const m = L.marker([a.latitude,a.longitude],{icon:markerIcon(a)}).addTo(markers);
     m.on('click',()=>selectAircraft(a));
-    const tip = [(a.callsign||a.hex), a.aircraft_type, a.altitude_ft!=null?a.altitude_ft+'ft':null]
-                  .filter(Boolean).join(' · ');
-    m.bindTooltip(tip);
+    const badges = [
+      a.military  ? '<span class="pill pill-red">MIL</span>' : '',
+      a.on_ground ? '<span class="pill pill-yellow">GND</span>' : '',
+    ].filter(Boolean).join('');
+    const alt = a.altitude_ft!=null ? Math.round(a.altitude_ft).toLocaleString()+' ft' : '—';
+    const spd = a.ground_speed_kt!=null ? Math.round(a.ground_speed_kt)+' kt' : '—';
+    const hdg = a.track!=null ? Math.round(a.track)+'°' : '—';
+    const tip = `<div class="fr-head">${a.callsign||a.hex} ${badges}</div>
+      <div class="fr-sub">${[a.aircraft_type||'Unknown', a.registration, a.hex].filter(Boolean).join(' · ')}</div>
+      <div class="fr-grid">
+        <span>Alt</span><b>${alt}</b>
+        <span>Spd</span><b>${spd}</b>
+        <span>Hdg</span><b>${hdg}</b>
+        ${a.squawk?`<span>Sqk</span><b>${a.squawk}</b>`:''}
+        ${a.distance_nm!=null?`<span>Dist</span><b>${a.distance_nm} NM</b>`:''}
+      </div>`;
+    m.bindTooltip(tip,{direction:'top',offset:[0,-10],className:'fr-tip',opacity:1});
   });
 
   document.getElementById('count').textContent        = valid.length;
@@ -451,6 +477,7 @@ function selectAircraft(a){
 // ═══════════════════════════════════════════════════════════════════════════
 function setMode(m){
   mode = m;
+  lastCenteredMode = '';
   ['world','local','me','airport'].forEach(x=>{
     document.getElementById('btn-'+x).classList.toggle('active', x===m);
   });
@@ -473,9 +500,17 @@ async function refresh(){
     } else if(mode==='local'){
       if(!locations.length) await loadLocations();
       const loc = locations.find(x=>x.is_primary)||locations[0];
-      if(!loc){ setStatus('Add a location first'); return; }
-      payload = await api(`/api/radar/nearby?lat=${loc.latitude}&lon=${loc.longitude}&radius_nm=${loc.radius_nm}`);
-      drawCircle(loc.latitude, loc.longitude, loc.radius_nm);
+      if(!loc){
+        // No saved location yet: fall back to current GPS/IP location
+        if(myLat==null){ await fetchMyLocation(); return; }
+        if(lastCenteredMode!=='local'){ map.setView([myLat,myLon],9); lastCenteredMode='local'; }
+        drawCircle(myLat, myLon, 50);
+        payload = await api(`/api/radar/nearby-me?lat=${myLat}&lon=${myLon}&radius_nm=50`);
+      } else {
+        if(lastCenteredMode!=='local'){ map.setView([loc.latitude,loc.longitude],9); lastCenteredMode='local'; }
+        drawCircle(loc.latitude, loc.longitude, loc.radius_nm);
+        payload = await api(`/api/radar/nearby?lat=${loc.latitude}&lon=${loc.longitude}&radius_nm=${loc.radius_nm}`);
+      }
     } else if(mode==='me'){
       if(myLat==null){ await fetchMyLocation(); return; }
       const r = document.getElementById('me-radius').value;
@@ -494,28 +529,59 @@ async function refresh(){
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
-// Near-Me
+// Near-Me (cached + fast GPS/IP)
 // ═══════════════════════════════════════════════════════════════════════════
-async function fetchMyLocation(){
+let lastCenteredMode = '';
+
+function saveMyLocCache(lat, lon, label){
+  try{ localStorage.setItem('fr_my_loc', JSON.stringify({lat, lon, label, ts: Date.now()})); }catch(_){}
+}
+
+function loadMyLocCache(){
+  try{
+    const raw = localStorage.getItem('fr_my_loc');
+    if(!raw) return null;
+    const c = JSON.parse(raw);
+    if(Date.now() - c.ts < 300000 && c.lat!=null && c.lon!=null) return c;
+  }catch(_){}
+  return null;
+}
+
+async function fetchMyLocation(forceFresh=false){
+  if(!forceFresh){
+    const cached = loadMyLocCache();
+    if(cached){
+      myLat = cached.lat; myLon = cached.lon;
+      document.getElementById('my-loc-info').textContent = cached.label;
+      if(lastCenteredMode !== 'me'){ map.setView([myLat, myLon], 9); lastCenteredMode = 'me'; }
+      drawCircle(myLat, myLon, Number(document.getElementById('me-radius').value), '#56e888');
+      refresh();
+      return {lat: myLat, lon: myLon};
+    }
+  }
   setStatus('Detecting location…');
-  // 1. Try browser Geolocation API first (most accurate)
   if(navigator.geolocation){
-    navigator.geolocation.getCurrentPosition(
-      pos => {
-        myLat = pos.coords.latitude;
-        myLon = pos.coords.longitude;
-        document.getElementById('my-loc-info').textContent =
-          `📍 Browser GPS: ${myLat.toFixed(4)}, ${myLon.toFixed(4)}`;
-        refresh();
-      },
-      async () => {
-        // Fall back to IP-based
-        await ipFallbackLocation();
-      },
-      {timeout:8000, enableHighAccuracy:false}
-    );
+    return new Promise(resolve => {
+      navigator.geolocation.getCurrentPosition(
+        pos => {
+          myLat = pos.coords.latitude;
+          myLon = pos.coords.longitude;
+          const label = `📍 GPS: ${myLat.toFixed(4)}, ${myLon.toFixed(4)}`;
+          document.getElementById('my-loc-info').textContent = label;
+          saveMyLocCache(myLat, myLon, label);
+          map.setView([myLat, myLon], 9);
+          lastCenteredMode = 'me';
+          drawCircle(myLat, myLon, Number(document.getElementById('me-radius').value), '#56e888');
+          refresh();
+          resolve({lat: myLat, lon: myLon});
+        },
+        async () => { await ipFallbackLocation(); resolve({lat: myLat, lon: myLon}); },
+        {timeout:4000, maximumAge:300000, enableHighAccuracy:false}
+      );
+    });
   } else {
     await ipFallbackLocation();
+    return {lat: myLat, lon: myLon};
   }
 }
 
@@ -523,8 +589,14 @@ async function ipFallbackLocation(){
   try{
     const loc = await api('/api/radar/my-location');
     myLat = loc.latitude; myLon = loc.longitude;
-    document.getElementById('my-loc-info').textContent =
-      `📡 IP: ${loc.city}, ${loc.country} (${myLat?.toFixed(3)}, ${myLon?.toFixed(3)})`;
+    const label = `📡 IP: ${loc.city}, ${loc.country} (${myLat?.toFixed(3)}, ${myLon?.toFixed(3)})`;
+    document.getElementById('my-loc-info').textContent = label;
+    if(myLat!=null){
+      saveMyLocCache(myLat, myLon, label);
+      map.setView([myLat, myLon], 9);
+      lastCenteredMode = 'me';
+      drawCircle(myLat, myLon, Number(document.getElementById('me-radius').value), '#56e888');
+    }
     refresh();
   }catch(e){
     setStatus('Could not detect location: '+e.message);

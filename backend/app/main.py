@@ -742,21 +742,48 @@ def get_airports():
                  "radius_nm": a.radius_nm, "enabled": a.enabled}
                 for a in db.scalars(select(Airport).order_by(Airport.code)).all()]
 
+_AIRPORTS_ICAO = None
+_AIRPORTS_IATA = None
+
+def _lookup_airport_local(code: str):
+    """Look up airport (lat, lon, name) from airportsdata (ICAO or IATA)."""
+    global _AIRPORTS_ICAO, _AIRPORTS_IATA
+    try:
+        import airportsdata
+        if _AIRPORTS_ICAO is None:
+            _AIRPORTS_ICAO = airportsdata.load("ICAO")
+        if _AIRPORTS_IATA is None:
+            _AIRPORTS_IATA = airportsdata.load("IATA")
+    except Exception:
+        return None, None, None
+    rec = _AIRPORTS_ICAO.get(code) or _AIRPORTS_IATA.get(code)
+    if rec:
+        return rec.get("lat"), rec.get("lon"), rec.get("name")
+    return None, None, None
+
+async def resolve_airport_coords(code: str):
+    """Resolve (lat, lon, name) from local DB, airportsdata, or FreeFlight."""
+    lat, lon, name = _lookup_airport_local(code)
+    if lat is not None and lon is not None:
+        return lat, lon, name
+    payload = await fetch_json(app.state.http, f"/v1/airport/{code}")
+    if payload and isinstance(payload, dict):
+        lat = payload.get("lat") or payload.get("latitude")
+        lon = payload.get("lon") or payload.get("longitude")
+        name = payload.get("name")
+    return lat, lon, name
+
 @app.post("/api/airports")
 async def add_airport(body: AirportIn):
     code = body.code.strip().upper()
-    # Try to resolve coords via FreeFlight if not supplied
-    lat, lon = body.latitude, body.longitude
+    lat, lon, resolved_name = body.latitude, body.longitude, None
     if lat is None or lon is None:
-        payload = await fetch_json(app.state.http, f"/v1/airport/{code}")
-        if payload and isinstance(payload, dict):
-            lat = payload.get("lat") or payload.get("latitude")
-            lon = payload.get("lon") or payload.get("longitude")
+        lat, lon, resolved_name = await resolve_airport_coords(code)
     with Session() as db:
         existing = db.scalar(select(Airport).where(Airport.code == code))
         if existing:
             raise HTTPException(409, f"Airport {code} already saved")
-        ap = Airport(code=code, name=body.name, latitude=lat, longitude=lon,
+        ap = Airport(code=code, name=body.name or resolved_name, latitude=lat, longitude=lon,
                      radius_nm=body.radius_nm, enabled=body.enabled)
         db.add(ap)
         db.commit()
@@ -795,17 +822,13 @@ async def aircraft_near_airport(
 ):
     """Live aircraft near an airport code (ICAO preferred, IATA accepted)."""
     code = code.strip().upper()
-    # Try to get airport coords from FreeFlight or our DB
-    lat = lon = None
+    lat = lon = name = None
     with Session() as db:
         ap = db.scalar(select(Airport).where(Airport.code == code))
         if ap and ap.latitude is not None:
-            lat, lon = ap.latitude, ap.longitude
+            lat, lon, name = ap.latitude, ap.longitude, ap.name
     if lat is None:
-        payload = await fetch_json(app.state.http, f"/v1/airport/{code}")
-        if payload and isinstance(payload, dict):
-            lat = payload.get("lat") or payload.get("latitude")
-            lon = payload.get("lon") or payload.get("longitude")
+        lat, lon, name = await resolve_airport_coords(code)
     if lat is None or lon is None:
         raise HTTPException(404, f"Could not resolve coordinates for airport {code}. "
                                  "Save it with explicit lat/lon via POST /api/airports.")
@@ -819,7 +842,7 @@ async def aircraft_near_airport(
             a["distance_nm"] = round(haversine_nm(lat, lon, a["latitude"], a["longitude"]), 1)
             ac.append(a)
     ac.sort(key=lambda x: x["distance_nm"] or 999)
-    return {"airport": code, "count": len(ac), "aircraft": ac,
+    return {"airport": code, "name": name, "count": len(ac), "aircraft": ac,
             "center": {"lat": lat, "lon": lon}, "radius_nm": radius_nm,
             "updated_at": now_utc().isoformat()}
 
