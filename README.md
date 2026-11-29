@@ -1,6 +1,6 @@
-# Home Flight Radar v0.4
+# Home Flight Radar
 
-A self-hosted, LAN-only ADS-B flight tracker built on:
+A self-hosted, cross-platform (Linux, macOS, Windows) ADS-B flight tracker built on:
 
 | Component | Role |
 |---|---|
@@ -14,50 +14,57 @@ A self-hosted, LAN-only ADS-B flight tracker built on:
 
 ## 1. Prerequisites
 
-- Docker Desktop (Windows) or Docker Engine + Compose plugin (Linux/Mac/NAS)
-- The host machine's LAN IP — in this project `192.168.50.5`. If yours differs, edit the **three `ports:` bindings** in `compose.yaml` before starting.
+- Docker Desktop (Windows / macOS) or Docker Engine + Compose plugin (Linux)
 
 ---
 
-## 2. First-time setup
+## 2. Quick start (Linux, macOS, Windows)
+
+Clone the repository and start all services (FreeFlight, PostgreSQL, Backend) with one command:
 
 ```bash
-# 1. Enter the project directory
-cd path/to/flight-radar
-
-# 2. Create your .env from the example
-cp .env.example .env
-
-# 3. Generate and paste a strong password
-#    Linux/Mac/WSL:
-openssl rand -hex 32
-#    Windows PowerShell:
-python -c "import secrets; print(secrets.token_hex(32))"
-# → Paste the output as POSTGRES_PASSWORD= in .env
-
-# 4. Validate the compose file
-docker compose config
-
-# 5. Build and start
+git clone https://github.com/arjaar/Flight-Tracker.git
+cd Flight-Tracker
 docker compose up -d --build
+```
 
-# 6. Watch startup logs
+Watch startup logs:
+
+```bash
 docker compose logs -f backend
 ```
 
-The backend waits for PostgreSQL health before starting the API and collector.
+### Optional: customize password, ports, or LAN IP
+
+By default, the stack binds `0.0.0.0` (accessible via `localhost` and your machine's LAN IP) with a default dev database password. For a persistent LAN deployment:
+
+```bash
+# Linux / macOS:
+cp .env.example .env
+
+# Windows PowerShell:
+Copy-Item .env.example .env
+```
+
+Edit `.env` to set a strong `POSTGRES_PASSWORD`, and optionally `BIND_IP` (e.g. `192.168.50.5`), `FREEFLIGHT_PORT`, or `BACKEND_PORT`. Then restart:
+
+```bash
+docker compose up -d --build
+```
 
 ---
 
 ## 3. Open the interfaces
 
+Replace `localhost` with your server's LAN IP if accessing from another device on your network:
+
 | URL | Purpose |
 |---|---|
-| `http://192.168.50.5:8011/` | Custom dashboard (browser client) |
-| `http://192.168.50.5:8011/docs` | Interactive API docs (Swagger UI) |
-| `http://192.168.50.5:8011/health` | Health check |
-| `http://192.168.50.5:8010/` | FreeFlight live map |
-| `http://192.168.50.5:8010/docs` | FreeFlight API docs |
+| `http://localhost:8011/` | Custom dashboard (browser client) |
+| `http://localhost:8011/docs` | Interactive API docs (Swagger UI) |
+| `http://localhost:8011/health` | Health check |
+| `http://localhost:8010/` | FreeFlight live map |
+| `http://localhost:8010/docs` | FreeFlight API docs |
 
 ---
 
@@ -111,7 +118,7 @@ Saved and enabled airports are polled every 30 seconds alongside your named loca
 
 Image endpoint:
 ```
-http://192.168.50.5:8011/api/eink/trmnl.png
+http://<HOST_IP>:8011/api/eink/trmnl.png
 ```
 
 Configure TRMNL BYOD or your firmware to fetch this URL. Recommended poll interval: **5–10 minutes**.
@@ -126,7 +133,7 @@ The image is a strict 1-bit (black/white) PNG:
 
 Image endpoint:
 ```
-http://192.168.50.5:8011/api/eink/color.png
+http://<HOST_IP>:8011/api/eink/color.png
 ```
 
 5-color palette: black, white, red, yellow, green.  
@@ -139,13 +146,13 @@ http://192.168.50.5:8011/api/eink/color.png
 ### 5c. Monochrome fallback (1200×1600)
 
 ```
-http://192.168.50.5:8011/api/eink/current.png
+http://<HOST_IP>:8011/api/eink/current.png
 ```
 
 ### 5d. Manual render
 
 ```bash
-curl -X POST http://192.168.50.5:8011/api/eink/render
+curl -X POST http://localhost:8011/api/eink/render
 ```
 
 Or use the **E-Ink** tab in the browser UI → **🖥 Render all images now**.
@@ -174,12 +181,12 @@ Or use the **E-Ink** tab in the browser UI → **🖥 Render all images now**.
 | GET | `/api/radar/my-location` | IP-geolocation (city, lat, lon) |
 | GET | `/api/radar/airport/{code}?radius_nm=` | Live aircraft near airport |
 | GET | `/api/locations` | Saved locations list |
-| POST| `/api/locations` | Add a location |
-| DELETE| `/api/locations/{id}` | Remove a location |
+| POST | `/api/locations` | Add a location |
+| DELETE | `/api/locations/{id}` | Remove a location |
 | GET | `/api/airports` | Saved airports list |
-| POST| `/api/airports` | Add an airport |
-| PATCH| `/api/airports/{id}` | Update radius or enabled flag |
-| DELETE| `/api/airports/{id}` | Remove an airport |
+| POST | `/api/airports` | Add an airport |
+| PATCH | `/api/airports/{id}` | Update radius or enabled flag |
+| DELETE | `/api/airports/{id}` | Remove an airport |
 | GET | `/api/aircraft/search?q=` | Search by callsign or ICAO hex |
 | GET | `/api/aircraft/{hex}/history` | Stored observations |
 | GET | `/api/favorites` | Favourite aircraft list |
@@ -188,9 +195,9 @@ Or use the **E-Ink** tab in the browser UI → **🖥 Render all images now**.
 | GET | `/api/eink/current.png` | Monochrome 1200×1600 PNG |
 | GET | `/api/eink/trmnl.png` | TRMNL OG 800×480 B&W PNG |
 | GET | `/api/eink/color.png` | Seeed E1004 color 1200×1600 PNG |
-| POST| `/api/eink/render` | Force re-render all three images |
+| POST | `/api/eink/render` | Force re-render all three images |
 
-Full interactive docs: `http://192.168.50.5:8011/docs`
+Full interactive docs: `http://localhost:8011/docs`
 
 ---
 
@@ -216,11 +223,14 @@ cat backup.sql | docker compose exec -T postgres psql -U flight_user -d flight_r
 
 ---
 
-## 9. Configuration reference (compose.yaml / .env)
+## 9. Configuration reference (`compose.yaml` / `.env`)
 
 | Variable | Default | Description |
 |---|---|---|
-| `POSTGRES_PASSWORD` | *required* | PostgreSQL password |
+| `BIND_IP` | `0.0.0.0` | Host IP to bind ports to |
+| `FREEFLIGHT_PORT` | `8010` | Host port for FreeFlight |
+| `BACKEND_PORT` | `8011` | Host port for dashboard & API |
+| `POSTGRES_PASSWORD` | `flight_radar_dev` | PostgreSQL password |
 | `LOCAL_POLL_SECONDS` | `30` | Poll interval for locations & airports |
 | `WORLD_POLL_SECONDS` | `900` | Worldwide favourites poll interval |
 | `RETENTION_DAYS` | `7` | How many days of observations to keep |
@@ -239,4 +249,3 @@ cat backup.sql | docker compose exec -T postgres psql -U flight_user -d flight_r
 4. **Map tiles:** public OpenStreetMap tile service. Follow the tile usage policy; do not bulk-download.
 5. **Security:** LAN-only, no authentication. Do not expose through a public reverse proxy without adding auth.
 6. **Data rights:** respect ADSB.lol, airplanes.live, ADSB.fi, OpenSky terms. Commercial use may need separate permission.
-7. **Stack isolation:** this Compose project is independent. It does not affect Jellyfin, Nginx Proxy Manager, NAS mounts or other services.
