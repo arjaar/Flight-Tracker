@@ -902,6 +902,56 @@ async def search_aircraft(q: str):
         rows = [payload] if isinstance(payload, dict) else payload
     return {"aircraft": [normalize_aircraft(x) for x in rows]}
 
+_PHOTO_CACHE: dict[str, tuple[float, dict]] = {}
+_PHOTO_TTL_SECONDS = 21600  # 6 hours
+
+@app.get("/api/aircraft/{hex_id}/photo")
+async def aircraft_photo(hex_id: str, reg: Optional[str] = None):
+    """Fetch aircraft photo thumbnail (cached 6h) from FreeFlight or Planespotters."""
+    hx = hex_id.strip().lower()
+    if not hx or len(hx) > 16 or any(c in hx for c in ("/", "\\", "?", "#")):
+        raise HTTPException(422, "Invalid ICAO hex")
+    now_ts = asyncio.get_running_loop().time()
+    cached = _PHOTO_CACHE.get(hx)
+    if cached and now_ts - cached[0] < _PHOTO_TTL_SECONDS:
+        return cached[1]
+
+    result = {"hex": hx, "url": None, "photographer": None}
+    # 1. Try FreeFlight aircraft info if available
+    ff = await fetch_json(app.state.http, f"/v1/aircraft/{hx}/info")
+    if isinstance(ff, dict):
+        url = ff.get("photo_url") or ff.get("image_url") or ff.get("thumbnail")
+        if url:
+            result["url"] = url
+            result["photographer"] = ff.get("photographer")
+
+    # 2. Fall back to Planespotters public API by hex (then registration)
+    if not result["url"]:
+        ps_urls = [f"https://api.planespotters.net/pub/photos/hex/{hx}"]
+        if reg:
+            clean_reg = reg.strip().upper()
+            if clean_reg and not any(c in clean_reg for c in ("/", "\\", "?", "#")):
+                ps_urls.append(f"https://api.planespotters.net/pub/photos/reg/{clean_reg}")
+        for ps_url in ps_urls:
+            try:
+                r = await app.state.http.get(ps_url, timeout=4.0)
+                if r.status_code == 200:
+                    photos = (r.json() or {}).get("photos") or []
+                    if photos:
+                        p = photos[0]
+                        thumb = p.get("thumbnail_large") or p.get("thumbnail") or {}
+                        if thumb.get("src"):
+                            result["url"] = thumb["src"]
+                            result["photographer"] = p.get("photographer")
+                            break
+            except (httpx.HTTPError, ValueError):
+                pass
+
+    if len(_PHOTO_CACHE) > 2000:
+        _PHOTO_CACHE.clear()
+    _PHOTO_CACHE[hx] = (now_ts, result)
+    return result
+
 @app.get("/api/aircraft/{hex_id}/history")
 def aircraft_history(hex_id: str, hours: int = 24):
     since = now_utc() - timedelta(hours=min(max(hours, 1), max(1, RETENTION_DAYS) * 24))

@@ -119,6 +119,8 @@ button:hover,.btn:hover{border-color:var(--accent);background:#1a3348}
 .fr-tip .fr-sub{color:var(--muted);font-size:11px}
 .fr-tip .fr-grid{display:grid;grid-template-columns:auto auto;gap:2px 12px;margin-top:4px;font-size:11px}
 .fr-tip .fr-grid span{color:var(--muted)}
+.fr-photo{display:block;width:210px;max-height:130px;object-fit:cover;border-radius:6px;margin-top:6px;border:1px solid #2a3f5d}
+.fr-credit{font-size:10px;color:var(--muted);margin-top:2px}
 .leaflet-control-attribution{font-size:9px}
 
 /* ── responsive ── */
@@ -359,6 +361,28 @@ let favorites  = new Set();
 let selected   = null;
 let alertSeen  = 0;
 let myLat      = null, myLon = null;  // current resolved location
+const photoCache = new Map();
+
+async function getAircraftPhoto(hex, reg){
+  if(!hex) return null;
+  if(photoCache.has(hex)) return photoCache.get(hex);
+  try{
+    const q = reg ? `?reg=${encodeURIComponent(reg)}` : '';
+    const data = await api(`/api/aircraft/${encodeURIComponent(hex)}/photo${q}`);
+    photoCache.set(hex, data);
+    return data;
+  }catch(_){
+    const empty = {hex, url: null};
+    photoCache.set(hex, empty);
+    return empty;
+  }
+}
+
+function photoHtml(p){
+  if(!p || !p.url) return '';
+  const cred = p.photographer ? `<div class="fr-credit">📷 ${p.photographer}</div>` : '';
+  return `<img class="fr-photo" src="${p.url}" alt="aircraft">${cred}`;
+}
 
 // ═══════════════════════════════════════════════════════════════════════════
 // API helpers
@@ -419,7 +443,7 @@ function draw(rows){
     const alt = a.altitude_ft!=null ? Math.round(a.altitude_ft).toLocaleString()+' ft' : '—';
     const spd = a.ground_speed_kt!=null ? Math.round(a.ground_speed_kt)+' kt' : '—';
     const hdg = a.track!=null ? Math.round(a.track)+'°' : '—';
-    const tip = `<div class="fr-head">${a.callsign||a.hex} ${badges}</div>
+    const tipHtml = (p) => `<div class="fr-head">${a.callsign||a.hex} ${badges}</div>
       <div class="fr-sub">${[a.aircraft_type||'Unknown', a.registration, a.hex].filter(Boolean).join(' · ')}</div>
       <div class="fr-grid">
         <span>Alt</span><b>${alt}</b>
@@ -427,8 +451,15 @@ function draw(rows){
         <span>Hdg</span><b>${hdg}</b>
         ${a.squawk?`<span>Sqk</span><b>${a.squawk}</b>`:''}
         ${a.distance_nm!=null?`<span>Dist</span><b>${a.distance_nm} NM</b>`:''}
-      </div>`;
-    m.bindTooltip(tip,{direction:'top',offset:[0,-10],className:'fr-tip',opacity:1});
+      </div>${photoHtml(p)}`;
+    m.bindTooltip(tipHtml(photoCache.get(a.hex)),{direction:'top',offset:[0,-10],className:'fr-tip',opacity:1});
+    m.on('tooltipopen', async () => {
+      if(photoCache.has(a.hex)) return;
+      const p = await getAircraftPhoto(a.hex, a.registration);
+      if(p && p.url && m.isTooltipOpen()){
+        m.setTooltipContent(tipHtml(p));
+      }
+    });
   });
 
   document.getElementById('count').textContent        = valid.length;
@@ -456,19 +487,28 @@ function selectAircraft(a){
   const milPill = a.military?'<span class="pill pill-red">MILITARY</span> ':'';
   const gndPill = a.on_ground?'<span class="pill pill-yellow">ON GROUND</span> ':'';
   document.getElementById('detail').innerHTML = `
-    <b>${a.callsign||'Unknown callsign'}</b> ${milPill}${gndPill}<br>
-    ICAO: ${a.hex}<br>
-    Registration: ${fmt(a.registration)}<br>
-    Type: ${fmt(a.aircraft_type)}<br>
-    Altitude: ${fmt(a.altitude_ft)} ft<br>
-    Speed: ${fmt(a.ground_speed_kt)} kt<br>
-    Heading: ${fmt(a.track)}°<br>
-    Squawk: ${fmt(a.squawk)}<br>
-    ${a.distance_nm!=null?'Distance: '+a.distance_nm+' NM<br>':''}
-    <div class="row" style="margin-top:8px">
-      <button onclick="toggleFavorite('${a.hex}')">${isFav?'★ Remove':'☆ Favourite'}</button>
-      <button onclick="showHistory('${a.hex}')">History</button>
+    <div class="detail-box">
+      <b>${a.callsign||'Unknown callsign'}</b> ${milPill}${gndPill}<br>
+      <div id="detail-photo">${photoHtml(photoCache.get(a.hex))}</div>
+      ICAO: ${a.hex}<br>
+      Registration: ${fmt(a.registration)}<br>
+      Type: ${fmt(a.aircraft_type)}<br>
+      Altitude: ${fmt(a.altitude_ft)} ft<br>
+      Speed: ${fmt(a.ground_speed_kt)} kt<br>
+      Heading: ${fmt(a.track)}°<br>
+      Squawk: ${fmt(a.squawk)}<br>
+      ${a.distance_nm!=null?'Distance: '+a.distance_nm+' NM<br>':''}
+      <div class="row" style="margin-top:8px">
+        <button onclick="toggleFavorite('${a.hex}')">${isFav?'★ Remove':'☆ Favourite'}</button>
+        <button onclick="showHistory('${a.hex}')">History</button>
+      </div>
     </div>`;
+  if(!photoCache.has(a.hex)){
+    getAircraftPhoto(a.hex, a.registration).then(p => {
+      const el = document.getElementById('detail-photo');
+      if(el && selected && selected.hex === a.hex) el.innerHTML = photoHtml(p);
+    });
+  }
   if(a.latitude!=null) map.setView([a.latitude,a.longitude], Math.max(map.getZoom(),8));
 }
 
