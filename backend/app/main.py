@@ -1001,31 +1001,26 @@ def _lookup_airport_local(code: str):
             _AIRPORTS_ICAO = airportsdata.load("ICAO")
         if _AIRPORTS_IATA is None:
             _AIRPORTS_IATA = airportsdata.load("IATA")
-    except Exception:
+    except Exception as exc:  # stale image without airportsdata shows here, not as a silent miss
+        print(f"airportsdata load failed: {exc}")
         return None, None, None
     rec = _AIRPORTS_ICAO.get(code) or _AIRPORTS_IATA.get(code)
     if rec:
         return rec.get("lat"), rec.get("lon"), rec.get("name")
     return None, None, None
 
-async def resolve_airport_coords(code: str):
-    """Resolve (lat, lon, name) from local DB, airportsdata, or FreeFlight."""
-    lat, lon, name = _lookup_airport_local(code)
-    if lat is not None and lon is not None:
-        return lat, lon, name
-    payload = await fetch_json(app.state.http, f"/v1/airport/{code}")
-    if payload and isinstance(payload, dict):
-        lat = payload.get("lat") or payload.get("latitude")
-        lon = payload.get("lon") or payload.get("longitude")
-        name = payload.get("name")
-    return lat, lon, name
+def resolve_airport_coords(code: str):
+    """Resolve (lat, lon, name) from airportsdata. FreeFlight has no airport endpoint (404), so no fallback."""
+    return _lookup_airport_local(code)
 
 @app.post("/api/airports")
 async def add_airport(body: AirportIn):
     code = body.code.strip().upper()
     lat, lon, resolved_name = body.latitude, body.longitude, None
     if lat is None or lon is None:
-        lat, lon, resolved_name = await resolve_airport_coords(code)
+        lat, lon, resolved_name = resolve_airport_coords(code)
+        if lat is None or lon is None:
+            raise HTTPException(422, f"Unknown airport code {code}: pick it from search")
     with Session() as db:
         existing = db.scalar(select(Airport).where(Airport.code == code))
         if existing:
@@ -1075,7 +1070,7 @@ async def aircraft_near_airport(
         if ap and ap.latitude is not None:
             lat, lon, name = ap.latitude, ap.longitude, ap.name
     if lat is None:
-        lat, lon, name = await resolve_airport_coords(code)
+        lat, lon, name = resolve_airport_coords(code)
     if lat is None or lon is None:
         raise HTTPException(404, f"Could not resolve coordinates for airport {code}. "
                                  "Save it with explicit lat/lon via POST /api/airports.")
