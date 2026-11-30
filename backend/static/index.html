@@ -148,6 +148,7 @@ button:hover,.btn:hover{border-color:var(--accent);background:#1a3348}
   background:transparent;border-radius:0;padding:9px 11px;
 }
 .ac-dd button:hover,.ac-dd button.active{background:#183048}
+.ac-dd .ac-msg{padding:9px 11px;color:var(--muted);font-size:12px}
 .ac-dd .ac-code{font-weight:700;color:var(--accent);margin-right:6px}
 .ac-dd .ac-name{color:var(--muted);font-size:12px}
 .ac-wrap{position:relative}
@@ -592,7 +593,7 @@ function airportSuggest(input, ddId, onPick){
       const data = await api(`/api/airports/search?q=${encodeURIComponent(q)}&limit=10`);
       const rows = data.airports || [];
       _acActive = -1;
-      if(!rows.length){ dd.classList.add('hidden'); dd.innerHTML=''; return; }
+      if(!rows.length){ dd.innerHTML='<div class="ac-msg">No airports match</div>'; dd.classList.remove('hidden'); return; }
       dd.innerHTML = rows.map((ap,i)=>{
         const code = ap.iata || ap.icao || '';
         const label = [ap.icao, ap.iata].filter(Boolean).join(' / ');
@@ -605,7 +606,10 @@ function airportSuggest(input, ddId, onPick){
       dd.querySelectorAll('button').forEach(btn=>{
         btn.onmousedown = e => { e.preventDefault(); pickAirport(btn, input, dd, onPick); };
       });
-    }catch(_){ dd.classList.add('hidden'); }
+    }catch(e){  // visible, not silent: stale image (404) or missing airportsdata shows up here
+      dd.innerHTML = `<div class="ac-msg">Airport search failed: ${String(e.message||e).slice(0,80)}<br>Rebuild: docker compose up -d --build</div>`;
+      dd.classList.remove('hidden');
+    }
   }, 120);
 }
 

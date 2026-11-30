@@ -1301,19 +1301,19 @@ def search_airports(q: str = Query(..., min_length=1, max_length=40), limit: int
     needle = q.strip().upper()
     if not needle:
         return {"airports": []}
-    starts, contains = [], []
-    for ap in _AIRPORT_SEARCH_INDEX or []:
+    exact, starts, contains = [], [], []
+    for ap in _AIRPORT_SEARCH_INDEX or []:  # full scan (~28k rows): exact code must outrank prefix hits like PATA for "PAT"
         icao = ap["icao"] or ""
         iata = ap["iata"] or ""
         name = (ap["name"] or "").upper()
         city = (ap["city"] or "").upper()
-        if icao.startswith(needle) or iata.startswith(needle):
+        if needle in (icao, iata):
+            exact.append(ap)
+        elif icao.startswith(needle) or iata.startswith(needle):
             starts.append(ap)
         elif needle in name or needle in city or needle in icao or needle in iata:
             contains.append(ap)
-        if len(starts) >= limit:
-            break
-    hits = (starts + contains)[:limit]
+    hits = (exact + starts + contains)[:limit]
     return {"airports": hits, "count": len(hits)}
 
 def _route_fits_track(lat, lon, track, dest_lat, dest_lon, orig_lat=None, orig_lon=None) -> bool:

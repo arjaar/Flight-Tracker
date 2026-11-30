@@ -28,6 +28,8 @@ cd Flight-Tracker
 docker compose up -d --build
 ```
 
+**Updating:** the code is baked into the image, so after every `git pull` re-run `docker compose up -d --build`. Plain `docker compose up -d` keeps running the old build.
+
 Watch startup logs:
 
 ```bash

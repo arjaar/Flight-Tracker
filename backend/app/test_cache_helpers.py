@@ -89,6 +89,12 @@ def test_adsbdb_route():
     assert _parse_hexdb_route(_adsbdb_as_hexdb({"response": "unknown callsign"}))["route"] is None
 
 
+def test_airport_search_exact_first():
+    from app.main import search_airports
+    assert search_airports("PAT", 10)["airports"][0]["iata"] == "PAT"  # Patna, not PATA/US prefix hits
+    assert search_airports("DEL", 10)["airports"][0]["iata"] == "DEL"
+
+
 def test_nearest_airport():
     from app.main import _nearest_airport
     ap = _nearest_airport(28.5562, 77.1000)  # DEL
@@ -116,6 +122,7 @@ if __name__ == "__main__":
     test_vertical_rate_kept()
     test_route_track_check()
     test_adsbdb_route()
+    test_airport_search_exact_first()
     test_nearest_airport()
     test_derive_route_latest_flight()
     test_radius_clamp()
