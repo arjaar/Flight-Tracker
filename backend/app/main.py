@@ -1409,13 +1409,17 @@ async def aircraft_route(
     if raw["route"] and _route_fits_track(lat, lon, track, raw.get("dest_lat"), raw.get("dest_lon"),
                                           raw.get("origin_lat"), raw.get("origin_lon")):
         return raw
-    # Callsign DB missing or contradicted by live heading → fall back to our own track
     derived = _track_route(hex) if hex else None
+    if raw["route"]:  # DB contradicted by live position: our track origin + DB destination, flagged unverified
+        o = derived or {}
+        dest_code = o.get("destination") or raw["destination"]
+        origin_code = o.get("origin")
+        return {**raw, "origin": origin_code, "origin_name": o.get("origin_name"),
+                "destination": dest_code, "destination_name": o.get("destination_name") or raw["destination_name"],
+                "route": f"{origin_code}–{dest_code}" if origin_code and dest_code else None, "unverified": True}
+    # Callsign DB missing → fall back to our own track
     if derived:
         return {"callsign": cs, **derived}
-    if raw["route"]:  # DB contradicted and nothing derived: show nothing rather than wrong
-        return {**raw, "origin": None, "destination": None, "origin_name": None,
-                "destination_name": None, "route": None, "source": "mismatch"}
     return raw
 
 async def _lookup_route(cs: str) -> dict:

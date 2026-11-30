@@ -125,6 +125,8 @@ button:hover,.btn:hover{border-color:var(--accent);background:#1a3348}
 .detail-route .end.to .city{margin-left:auto}
 .detail-route .arrow{color:var(--muted);font-size:18px;font-weight:700}
 .detail-route.loading .code,.detail-route.empty .code{color:var(--muted);font-size:18px}
+.detail-route.unverified .code{opacity:.5}
+.detail-route.unverified .arrow::after{content:"unverified";display:block;font-size:9px;font-weight:400;color:var(--muted)}
 .detail-stats{
   display:grid;grid-template-columns:repeat(3,1fr);gap:1px;background:var(--line);
   border-top:1px solid var(--line);
@@ -529,7 +531,7 @@ async function getAircraftRoute(a, force){
   const cs = (a.callsign || '').trim().toUpperCase();
   if(!cs || cs.length < 3) return null;
   const hit = routeCache.get(cs);
-  if(hit && (hit.route || !force)) return hit;
+  if(hit && ((hit.route && !hit.unverified) || !force)) return hit;
   try{
     const q = new URLSearchParams({callsign: cs});
     if(a.latitude!=null) q.set('lat', a.latitude);
@@ -567,7 +569,7 @@ function routeStripHtml(r, state){
   }
   // Partial route (track-derived) shows — for the unknown end
   const o = r.origin || '—', d = r.destination || '—';
-  return `<div class="detail-route">
+  return `<div class="detail-route${r.unverified?' unverified':''}">
     <div class="end"><span class="code">${o}</span><span class="city" title="${r.origin_name||''}">${r.origin_name||'Unknown'}</span></div>
     <span class="arrow">→</span>
     <div class="end to"><span class="code">${d}</span><span class="city" title="${r.destination_name||''}">${r.destination_name||'Unknown'}</span></div>
