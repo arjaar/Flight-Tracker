@@ -1252,6 +1252,16 @@ def _parse_hexdb_route(data) -> dict:
             }
     return empty
 
+def _adsbdb_as_hexdb(data):
+    """api.adsbdb.com/v0/callsign → hexdb v2 shape so _parse_hexdb_route handles both."""
+    fr = data.get("response") if isinstance(data, dict) else None
+    fr = fr.get("flightroute") if isinstance(fr, dict) else None  # not found → response is a string
+    if not isinstance(fr, dict) or not isinstance(fr.get("origin"), dict) or not isinstance(fr.get("destination"), dict):
+        return None
+    ap = lambda a: {"iata": a.get("iata_code"), "icao": a.get("icao_code"), "name": a.get("name"),
+                    "latitude": a.get("latitude"), "longitude": a.get("longitude")}
+    return {"origin": ap(fr["origin"]), "destination": ap(fr["destination"])}
+
 def _parse_route_payload(route_data) -> dict:
     """adsb.lol routeset row → origin/dest codes + names (aviation-monitor shape)."""
     empty = {
@@ -1422,6 +1432,20 @@ async def _lookup_route(cs: str) -> dict:
             result.update(parsed)
             result["source"] = "freeflight"
             break
+
+    # adsbdb direct: FreeFlight's /v1/route misses routes adsbdb has (IGO5381 HYD→TRV)
+    if not result["route"]:
+        for variant in _callsign_variants(cs):
+            try:
+                r = await app.state.http.get(f"https://api.adsbdb.com/v0/callsign/{variant}", timeout=3.0)
+                parsed = _parse_hexdb_route(_adsbdb_as_hexdb(r.json())) if r.status_code == 200 else {}
+            except (httpx.HTTPError, ValueError, TypeError) as exc:
+                print(f"adsbdb route failed for {variant}: {exc}")
+                continue
+            if parsed.get("route"):
+                result.update(parsed)
+                result["source"] = "adsbdb"
+                break
 
     # hexdb: strip India-style trailing letter (IGO611H → IGO611)
     if not result["route"]:

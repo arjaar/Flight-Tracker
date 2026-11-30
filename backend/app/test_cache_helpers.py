@@ -81,6 +81,14 @@ def test_derive_route_latest_flight():
     assert r["origin"] == "DEL" and r["destination"] is None  # not HDO from the earlier approach
 
 
+def test_adsbdb_route():
+    from app.main import _adsbdb_as_hexdb, _parse_hexdb_route
+    ap = lambda i, la, lo: {"iata_code": i, "icao_code": "X" + i, "name": i, "latitude": la, "longitude": lo}
+    r = _parse_hexdb_route(_adsbdb_as_hexdb({"response": {"flightroute": {"origin": ap("HYD", 17.2, 78.4), "destination": ap("TRV", 8.5, 76.9)}}}))
+    assert r["route"] == "HYD–TRV" and r["dest_lat"] == 8.5 and r["origin_lon"] == 78.4
+    assert _parse_hexdb_route(_adsbdb_as_hexdb({"response": "unknown callsign"}))["route"] is None
+
+
 def test_nearest_airport():
     from app.main import _nearest_airport
     ap = _nearest_airport(28.5562, 77.1000)  # DEL
@@ -107,6 +115,7 @@ if __name__ == "__main__":
     test_hexdb_and_variants()
     test_vertical_rate_kept()
     test_route_track_check()
+    test_adsbdb_route()
     test_nearest_airport()
     test_derive_route_latest_flight()
     test_radius_clamp()

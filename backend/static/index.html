@@ -524,10 +524,12 @@ function prefetchPhotos(rows){
   });
 }
 
-async function getAircraftRoute(a){
+// force (card click): re-ask backend unless we already hold a full DB route; misses/track-derived stay retryable
+async function getAircraftRoute(a, force){
   const cs = (a.callsign || '').trim().toUpperCase();
   if(!cs || cs.length < 3) return null;
-  if(routeCache.has(cs)) return routeCache.get(cs);
+  const hit = routeCache.get(cs);
+  if(hit && (hit.route || !force)) return hit;
   try{
     const q = new URLSearchParams({callsign: cs});
     if(a.latitude!=null) q.set('lat', a.latitude);
@@ -973,7 +975,7 @@ function selectAircraft(a){
   // Red selected icon
   draw(current);
 
-  getAircraftRoute(a).then(r => {
+  getAircraftRoute(a, true).then(r => {
     if(!selected || selected.hex !== a.hex) return;
     const el = document.getElementById('detail-route');
     if(el) el.outerHTML = `<div id="detail-route">${routeStripHtml(r)}</div>`;
