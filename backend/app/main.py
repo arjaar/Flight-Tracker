@@ -46,6 +46,8 @@ EINK_RADIUS_NM     = float(os.getenv("EINK_RADIUS_NM", "30"))
 # TRMNL OG: 800×480 e-paper
 TRMNL_WIDTH        = int(os.getenv("TRMNL_WIDTH", "800"))
 TRMNL_HEIGHT       = int(os.getenv("TRMNL_HEIGHT", "480"))
+# ponytail: FreeFlight/adsb.lol nearby returns [] at 500 NM (250 works). Cap until upstream fixed.
+FREEFLIGHT_MAX_RADIUS_NM = float(os.getenv("FREEFLIGHT_MAX_RADIUS_NM", "250"))
 
 _default_img = Path("/app/data/images") if Path("/app").is_dir() else Path("./data/images")
 IMAGE_DIR = Path(os.getenv("IMAGE_DIR", str(_default_img)))
@@ -53,6 +55,8 @@ IMAGE_DIR.mkdir(parents=True, exist_ok=True)
 LATEST_IMAGE       = IMAGE_DIR / "current.png"
 TRMNL_IMAGE        = IMAGE_DIR / "trmnl.png"
 COLOR_IMAGE        = IMAGE_DIR / "color.png"
+PHOTO_DIR = IMAGE_DIR / "photos"
+PHOTO_DIR.mkdir(parents=True, exist_ok=True)
 
 # In-memory radar snapshots — collector writes, API reads (ponytail: no Redis)
 _CACHE_LOCK = Lock()
@@ -182,7 +186,7 @@ def normalize_aircraft(row: dict) -> dict:
     if not isinstance(row, dict):
         return {"hex": "", "callsign": None, "registration": None, "aircraft_type": None,
                 "latitude": None, "longitude": None, "altitude_ft": None,
-                "ground_speed_kt": None, "track": None, "squawk": None,
+                "ground_speed_kt": None, "vertical_rate_fpm": None, "track": None, "squawk": None,
                 "on_ground": False, "military": False, "distance_nm": None,
                 "seen_pos_s": None, "position_source": None}
     lat = finite_number(row.get("lat", row.get("latitude")))
@@ -200,6 +204,7 @@ def normalize_aircraft(row: dict) -> dict:
         "longitude":       lon,
         "altitude_ft":     finite_number(row.get("altitude_ft", row.get("alt_baro"))),
         "ground_speed_kt": finite_number(row.get("ground_speed_kt", row.get("gs"))),
+        "vertical_rate_fpm": finite_number(row.get("vertical_rate_fpm", row.get("baro_rate"))),
         "track":           finite_number(row.get("track")),
         "squawk":          str(row.get("squawk")) if row.get("squawk") is not None else None,
         "on_ground":       bool(row.get("on_ground", False)),
@@ -309,6 +314,10 @@ def airline_from_callsign(call: Optional[str]) -> str:
 
 def _nearby_key(lat: float, lon: float, radius_nm: float) -> str:
     return f"{lat:.3f}:{lon:.3f}:{radius_nm:g}"
+
+def _effective_radius_nm(radius_nm: float) -> float:
+    """Clamp to FreeFlight-safe range (large radii come back empty)."""
+    return min(max(float(radius_nm), 1.0), FREEFLIGHT_MAX_RADIUS_NM)
 
 def _snapshot_from_rows(rows, lat: float, lon: float, radius_nm: float, name: str = "") -> dict:
     ac = []
@@ -708,14 +717,16 @@ async def collector():
                 # Parallel FreeFlight fetches (save_rows stays serial — DB)
                 loc_tasks = [
                     fetch_json(client, "/v1/flights/nearby", {
-                        "lat": loc.latitude, "lon": loc.longitude, "radius_nm": loc.radius_nm
+                        "lat": loc.latitude, "lon": loc.longitude,
+                        "radius_nm": _effective_radius_nm(loc.radius_nm),
                     })
                     for loc in locations
                 ]
                 ap_ready = [ap for ap in airports if ap.latitude is not None and ap.longitude is not None]
                 ap_tasks = [
                     fetch_json(client, "/v1/flights/nearby", {
-                        "lat": ap.latitude, "lon": ap.longitude, "radius_nm": ap.radius_nm
+                        "lat": ap.latitude, "lon": ap.longitude,
+                        "radius_nm": _effective_radius_nm(ap.radius_nm),
                     })
                     for ap in ap_ready
                 ]
@@ -728,18 +739,22 @@ async def collector():
                         continue
                     rows = rows_from_payload(payload)
                     save_rows(rows, location_id=loc.id)
-                    snap = _snapshot_from_rows(rows, loc.latitude, loc.longitude, loc.radius_nm, loc.name)
+                    r_eff = _effective_radius_nm(loc.radius_nm)
+                    snap = _snapshot_from_rows(rows, loc.latitude, loc.longitude, r_eff, loc.name)
                     with _CACHE_LOCK:
                         _LOCAL_CACHE[loc.id] = snap
-                    _put_nearby_cache(loc.latitude, loc.longitude, loc.radius_nm, snap)
+                    if snap["count"] > 0:
+                        _put_nearby_cache(loc.latitude, loc.longitude, r_eff, snap)
 
                 for ap, payload in zip(ap_ready, ap_payloads):
                     if isinstance(payload, Exception) or payload is None:
                         continue
                     rows = rows_from_payload(payload)
                     save_rows(rows, location_id=None)
-                    snap = _snapshot_from_rows(rows, ap.latitude, ap.longitude, ap.radius_nm, ap.code or "")
-                    _put_nearby_cache(ap.latitude, ap.longitude, ap.radius_nm, snap)
+                    r_eff = _effective_radius_nm(ap.radius_nm)
+                    snap = _snapshot_from_rows(rows, ap.latitude, ap.longitude, r_eff, ap.code or "")
+                    if snap["count"] > 0:
+                        _put_nearby_cache(ap.latitude, ap.longitude, r_eff, snap)
 
                 loop_time = time.monotonic()
                 if loop_time - last_world >= WORLD_POLL_SECONDS:
@@ -789,7 +804,11 @@ async def lifespan(app: FastAPI):
             conn.execute(text("SELECT 1 FROM airports LIMIT 1"))
         except Exception:
             Base.metadata.create_all(engine)
-    app.state.http = httpx.AsyncClient(timeout=httpx.Timeout(25, connect=5))
+    # Planespotters rejects generic/default httpx UA — identify the app.
+    app.state.http = httpx.AsyncClient(
+        timeout=httpx.Timeout(25, connect=5),
+        headers={"User-Agent": "HomeFlightRadar/0.5 (+https://github.com/arjunsuja/flight-tracker)"},
+    )
     task = asyncio.create_task(collector(), name="flight-data-collector")
     try:
         yield
@@ -809,7 +828,10 @@ app.mount("/static", StaticFiles(directory=str(_STATIC_DIR)), name="static")
 # ──────────────────────────────────────────────────────────────────────────────
 @app.get("/", response_class=HTMLResponse)
 def index():
-    return FileResponse(str(_STATIC_DIR / "index.html"))
+    return FileResponse(
+        str(_STATIC_DIR / "index.html"),
+        headers={"Cache-Control": "no-store"},
+    )
 
 @app.get("/health")
 def health():
@@ -887,16 +909,20 @@ async def nearby(
     lon:       float = Query(ge=-180, le=180),
     radius_nm: float = Query(50, ge=1, le=500),
 ):
-    cached = _get_nearby_cache(lat, lon, radius_nm)
+    r = _effective_radius_nm(radius_nm)
+    cached = _get_nearby_cache(lat, lon, r)
     if cached:
         return cached
     payload = await fetch_json(app.state.http, "/v1/flights/nearby",
-                               {"lat": lat, "lon": lon, "radius_nm": radius_nm})
+                               {"lat": lat, "lon": lon, "radius_nm": r})
     if payload is None:
         raise HTTPException(503, "FreeFlight nearby data unavailable")
-    snap = _snapshot_from_rows(rows_from_payload(payload), lat, lon, radius_nm)
+    snap = _snapshot_from_rows(rows_from_payload(payload), lat, lon, r)
     snap["source"] = "live"
-    _put_nearby_cache(lat, lon, radius_nm, snap)
+    snap["radius_nm"] = r
+    snap["requested_radius_nm"] = radius_nm
+    if snap["count"] > 0:  # never cache empty — 500 NM poison
+        _put_nearby_cache(lat, lon, r, snap)
     return snap
 
 @app.get("/api/radar/my-location")
@@ -928,16 +954,20 @@ async def nearby_me(
     radius_nm: float = Query(50, ge=1, le=500),
 ):
     """Aircraft within radius_nm — memory cache first, then live FreeFlight."""
-    cached = _get_nearby_cache(lat, lon, radius_nm)
+    r = _effective_radius_nm(radius_nm)
+    cached = _get_nearby_cache(lat, lon, r)
     if cached:
         return cached
     payload = await fetch_json(app.state.http, "/v1/flights/nearby",
-                               {"lat": lat, "lon": lon, "radius_nm": radius_nm})
+                               {"lat": lat, "lon": lon, "radius_nm": r})
     if payload is None:
         raise HTTPException(503, "FreeFlight nearby data unavailable")
-    snap = _snapshot_from_rows(rows_from_payload(payload), lat, lon, radius_nm)
+    snap = _snapshot_from_rows(rows_from_payload(payload), lat, lon, r)
     snap["source"] = "live"
-    _put_nearby_cache(lat, lon, radius_nm, snap)
+    snap["radius_nm"] = r
+    snap["requested_radius_nm"] = radius_nm
+    if snap["count"] > 0:
+        _put_nearby_cache(lat, lon, r, snap)
     return snap
 
 
@@ -1042,14 +1072,18 @@ async def aircraft_near_airport(
     if lat is None or lon is None:
         raise HTTPException(404, f"Could not resolve coordinates for airport {code}. "
                                  "Save it with explicit lat/lon via POST /api/airports.")
-    cached = _get_nearby_cache(lat, lon, radius_nm)
+    r = _effective_radius_nm(radius_nm)
+    cached = _get_nearby_cache(lat, lon, r)
     if cached:
         return {"airport": code, "name": name, **cached, "source": cached.get("source", "cache")}
     nearby_payload = await fetch_json(app.state.http, "/v1/flights/nearby",
-                                      {"lat": lat, "lon": lon, "radius_nm": radius_nm})
-    snap = _snapshot_from_rows(rows_from_payload(nearby_payload or {}), lat, lon, radius_nm, name or code)
+                                      {"lat": lat, "lon": lon, "radius_nm": r})
+    snap = _snapshot_from_rows(rows_from_payload(nearby_payload or {}), lat, lon, r, name or code)
     snap["source"] = "live"
-    _put_nearby_cache(lat, lon, radius_nm, snap)
+    snap["radius_nm"] = r
+    snap["requested_radius_nm"] = radius_nm
+    if snap["count"] > 0:
+        _put_nearby_cache(lat, lon, r, snap)
     return {"airport": code, "name": name, **snap}
 
 
@@ -1082,8 +1116,14 @@ def delete_location(location_id: int):
         loc = db.get(Location, location_id)
         if not loc:
             raise HTTPException(404, "Location not found")
+        # Observations FK → locations.id; drop children first or DELETE fails
+        db.query(Observation).filter(Observation.location_id == location_id).delete(
+            synchronize_session=False
+        )
         db.delete(loc)
         db.commit()
+    with _CACHE_LOCK:
+        _LOCAL_CACHE.pop(location_id, None)
     return {"deleted": True}
 
 
@@ -1108,55 +1148,350 @@ async def search_aircraft(q: str):
         rows = [payload] if isinstance(payload, dict) else payload
     return {"aircraft": [normalize_aircraft(x) for x in rows]}
 
-_PHOTO_CACHE: dict[str, tuple[float, dict]] = {}
-_PHOTO_TTL_SECONDS = 21600  # 6 hours
-
-@app.get("/api/aircraft/{hex_id}/photo")
-async def aircraft_photo(hex_id: str, reg: Optional[str] = None):
-    """Fetch aircraft photo thumbnail (cached 6h) from FreeFlight or Planespotters."""
+@app.get("/api/aircraft/{hex_id}/live")
+async def aircraft_live(hex_id: str):
+    """Live telemetry for one hex (bypasses radar snapshot cache)."""
     hx = hex_id.strip().lower()
     if not hx or len(hx) > 16 or any(c in hx for c in ("/", "\\", "?", "#")):
         raise HTTPException(422, "Invalid ICAO hex")
-    now_ts = asyncio.get_running_loop().time()
+    payload = await fetch_json(app.state.http, f"/v1/aircraft/{hx}")
+    rows = rows_from_payload(payload)
+    if not rows:
+        raise HTTPException(404, "Aircraft not found")
+    return normalize_aircraft(rows[0])
+
+_PHOTO_CACHE: dict[str, tuple[float, dict]] = {}
+_PHOTO_TTL_SECONDS = 21600  # 6 hours
+_ROUTE_CACHE: dict[str, tuple[float, dict]] = {}
+_ROUTE_TTL_SECONDS = 3600
+_AIRPORT_SEARCH_INDEX: Optional[list] = None
+
+def _ensure_airport_index():
+    """Build flat search list once from airportsdata (ICAO + IATA)."""
+    global _AIRPORT_SEARCH_INDEX, _AIRPORTS_ICAO, _AIRPORTS_IATA
+    if _AIRPORT_SEARCH_INDEX is not None:
+        return
+    out = []
+    seen = set()
+    try:
+        import airportsdata
+        if _AIRPORTS_ICAO is None:
+            _AIRPORTS_ICAO = airportsdata.load("ICAO")
+        if _AIRPORTS_IATA is None:
+            _AIRPORTS_IATA = airportsdata.load("IATA")
+        for code, rec in (_AIRPORTS_ICAO or {}).items():
+            icao = (rec.get("icao") or code or "").upper()
+            iata = (rec.get("iata") or "").upper()
+            key = icao or iata
+            if not key or key in seen:
+                continue
+            seen.add(key)
+            out.append({
+                "icao": icao or None,
+                "iata": iata or None,
+                "name": rec.get("name") or "",
+                "city": rec.get("city") or "",
+                "country": rec.get("country") or "",
+                "latitude": rec.get("lat"),
+                "longitude": rec.get("lon"),
+            })
+    except Exception as exc:
+        print(f"Airport index build failed: {exc}")
+        out = []
+    _AIRPORT_SEARCH_INDEX = out
+
+def _callsign_variants(cs: str) -> list[str]:
+    """IGO611H → also try IGO611 (India ADS-B often appends a letter)."""
+    out = [cs]
+    if len(cs) >= 4 and cs[-1].isalpha() and any(c.isdigit() for c in cs[:-1]):
+        stripped = cs[:-1]
+        if stripped not in out:
+            out.append(stripped)
+    return out
+
+def _parse_hexdb_route(data) -> dict:
+    """hexdb.io v2 routes/{callsign} → origin/dest (IATA preferred)."""
+    empty = {
+        "origin": None, "destination": None,
+        "origin_name": None, "destination_name": None,
+        "route": None,
+    }
+    if not isinstance(data, dict):
+        return empty
+    o, d = data.get("origin"), data.get("destination")
+    if isinstance(o, dict) and isinstance(d, dict):
+        oc = (o.get("iata") or o.get("icao") or "").upper()
+        dc = (d.get("iata") or d.get("icao") or "").upper()
+        if oc and dc:
+            return {
+                "origin": oc, "destination": dc,
+                "origin_name": o.get("name") or oc,
+                "destination_name": d.get("name") or dc,
+                "route": f"{oc}–{dc}",
+                "dest_lat": d.get("latitude", d.get("lat")),
+                "dest_lon": d.get("longitude", d.get("lon")),
+            }
+    # v1 fallback: {"route": "VOHS-VEVZ"}
+    route_codes = data.get("route")
+    if isinstance(route_codes, str) and "-" in route_codes:
+        codes = [c.strip().upper() for c in route_codes.split("-") if c.strip()]
+        if len(codes) >= 2:
+            return {
+                "origin": codes[0], "destination": codes[-1],
+                "origin_name": codes[0], "destination_name": codes[-1],
+                "route": f"{codes[0]}–{codes[-1]}",
+            }
+    return empty
+
+def _parse_route_payload(route_data) -> dict:
+    """adsb.lol routeset row → origin/dest codes + names (aviation-monitor shape)."""
+    empty = {
+        "origin": None, "destination": None,
+        "origin_name": None, "destination_name": None,
+        "route": None,
+    }
+    if not isinstance(route_data, dict):
+        return empty
+    route_codes = route_data.get("_airport_codes_iata") or route_data.get("route")
+    if not route_codes or not isinstance(route_codes, str):
+        return empty
+    codes = [c.strip().upper() for c in route_codes.split("-") if c.strip()]
+    if len(codes) < 2:
+        return empty
+    origin_code, dest_code = codes[0], codes[-1]
+    airports = route_data.get("_airports") or []
+
+    def _name(code):
+        match = next((a for a in airports if a.get("iata") == code or a.get("icao") == code), None)
+        if match:
+            return match.get("name") or match.get("municipality") or code
+        return code
+
+    return {
+        "origin": origin_code,
+        "destination": dest_code,
+        "origin_name": _name(origin_code),
+        "destination_name": _name(dest_code),
+        "route": f"{origin_code}–{dest_code}",
+    }
+
+@app.get("/api/airports/search")
+def search_airports(q: str = Query(..., min_length=1, max_length=40), limit: int = Query(12, ge=1, le=30)):
+    """Autocomplete for ICAO/IATA/name (airportsdata, local — no network)."""
+    _ensure_airport_index()
+    needle = q.strip().upper()
+    if not needle:
+        return {"airports": []}
+    starts, contains = [], []
+    for ap in _AIRPORT_SEARCH_INDEX or []:
+        icao = ap["icao"] or ""
+        iata = ap["iata"] or ""
+        name = (ap["name"] or "").upper()
+        city = (ap["city"] or "").upper()
+        if icao.startswith(needle) or iata.startswith(needle):
+            starts.append(ap)
+        elif needle in name or needle in city or needle in icao or needle in iata:
+            contains.append(ap)
+        if len(starts) >= limit:
+            break
+    hits = (starts + contains)[:limit]
+    return {"airports": hits, "count": len(hits)}
+
+def _route_fits_track(lat, lon, track, dest_lat, dest_lon) -> bool:
+    """Callsign route DBs go stale (IGO5121 said DEL→HYD while plane flew PAT→DEL).
+    Heading must point at destination within ±90°, unless already near it."""
+    if None in (lat, lon, track, dest_lat, dest_lon):
+        return True  # can't judge, keep
+    if haversine_nm(lat, lon, dest_lat, dest_lon) < 30:
+        return True
+    diff = (bearing_deg(lat, lon, dest_lat, dest_lon) - track + 180) % 360 - 180
+    return abs(diff) <= 90
+
+def _nearest_airport(lat: float, lon: float, max_nm: float = 15.0):
+    """Closest airport with an IATA code within max_nm (airportsdata, offline)."""
+    _ensure_airport_index()
+    best, best_d = None, max_nm
+    for ap in _AIRPORT_SEARCH_INDEX or []:
+        if not ap["iata"] or ap["latitude"] is None:
+            continue
+        d = haversine_nm(lat, lon, ap["latitude"], ap["longitude"])
+        if d < best_d:
+            best, best_d = ap, d
+    return best
+
+def _track_route(hex_id: str) -> Optional[dict]:
+    """Route from our own ADS-B track: dest = last low point near airport, origin = first low point.
+    ponytail: heuristic, only sees flights we recorded; no schedule data."""
+    since = now_utc() - timedelta(hours=12)
+    with Session() as db:
+        rows = db.scalars(select(Observation).where(
+            Observation.hex == hex_id.lower(), Observation.observed_at >= since
+        ).order_by(Observation.observed_at)).all()
+    if len(rows) < 2:
+        return None
+    def _end(r):
+        # Only the flight's first/last recorded point counts, and only if low (approach passes ≠ takeoff)
+        if r.latitude is None or r.altitude_ft is None or r.altitude_ft >= 10000:
+            return None
+        return _nearest_airport(r.latitude, r.longitude)
+    origin, dest = _end(rows[0]), _end(rows[-1])
+    if origin and dest and origin["iata"] == dest["iata"]:
+        origin = None  # ponytail: circuit/touch-and-go, not a route
+    if not origin and not dest:
+        return None
+    return {
+        "origin": origin["iata"] if origin else None,
+        "destination": dest["iata"],
+        "origin_name": origin["name"] if origin else None,
+        "destination_name": dest["name"],
+        "route": None, "source": "track",
+    }
+
+@app.get("/api/aircraft/route")
+async def aircraft_route(
+    callsign: str = Query(..., min_length=2, max_length=16),
+    lat: Optional[float] = Query(None, ge=-90, le=90),
+    lon: Optional[float] = Query(None, ge=-180, le=180),
+    track: Optional[float] = Query(None, ge=0, le=360),
+    hex: Optional[str] = Query(None, max_length=16),
+):
+    """Resolve DEP→ARR via FreeFlight/adsbdb, then hexdb. Checked against live heading."""
+    cs = callsign.strip().upper()
+    if any(c in cs for c in ("/", "\\", "?", "#")):
+        raise HTTPException(422, "Invalid callsign")
+    now_ts = time.monotonic()
+    cached = _ROUTE_CACHE.get(cs)
+    if cached and now_ts - cached[0] < _ROUTE_TTL_SECONDS:
+        raw = cached[1]
+    else:
+        raw = await _lookup_route(cs)
+        # Don't cache misses — a retry may succeed
+        if raw["route"]:
+            if len(_ROUTE_CACHE) > 2000:
+                _ROUTE_CACHE.clear()
+            _ROUTE_CACHE[cs] = (now_ts, raw)
+
+    if raw["route"] and _route_fits_track(lat, lon, track, raw.get("dest_lat"), raw.get("dest_lon")):
+        return raw
+    # Callsign DB missing or contradicted by live heading → fall back to our own track
+    derived = _track_route(hex) if hex else None
+    if derived:
+        return {"callsign": cs, **derived}
+    if raw["route"]:  # DB contradicted and nothing derived: show nothing rather than wrong
+        return {**raw, "origin": None, "destination": None, "origin_name": None,
+                "destination_name": None, "route": None, "source": "mismatch"}
+    return raw
+
+async def _lookup_route(cs: str) -> dict:
+    result = {
+        "callsign": cs,
+        "origin": None, "destination": None,
+        "origin_name": None, "destination_name": None,
+        "route": None, "source": None,
+    }
+    # FreeFlight /v1/route (adsbdb) — same {origin,destination:{iata,icao,name}} shape as hexdb
+    for variant in _callsign_variants(cs):
+        parsed = _parse_hexdb_route(await fetch_json(app.state.http, f"/v1/route/{variant}"))
+        if parsed.get("route"):
+            result.update(parsed)
+            result["source"] = "freeflight"
+            break
+
+    # hexdb: strip India-style trailing letter (IGO611H → IGO611)
+    if not result["route"]:
+        for variant in _callsign_variants(cs):
+            try:
+                r = await app.state.http.get(
+                    f"https://hexdb.io/api/v2/routes/{variant}", timeout=3.0,
+                )
+                if r.status_code != 200:
+                    continue
+                parsed = _parse_hexdb_route(r.json())
+                if parsed.get("route"):
+                    result.update(parsed)
+                    result["source"] = "hexdb"
+                    break
+            except (httpx.HTTPError, ValueError, TypeError) as exc:
+                print(f"hexdb route failed for {variant}: {exc}")
+
+    # ponytail: adsb.lol routeset dropped — returns HTTP 201 + empty body (2026), cost 6s per miss
+    return result
+
+@app.get("/api/aircraft/{hex_id}/photo")
+async def aircraft_photo(hex_id: str, reg: Optional[str] = None):
+    """Photo meta from Planespotters only (FreeFlight race made tips slower)."""
+    hx = hex_id.strip().lower()
+    if not hx or len(hx) > 16 or any(c in hx for c in ("/", "\\", "?", "#")):
+        raise HTTPException(422, "Invalid ICAO hex")
+    now_ts = time.monotonic()
     cached = _PHOTO_CACHE.get(hx)
     if cached and now_ts - cached[0] < _PHOTO_TTL_SECONDS:
         return cached[1]
 
-    result = {"hex": hx, "url": None, "photographer": None}
-    # 1. Try FreeFlight aircraft info if available
-    ff = await fetch_json(app.state.http, f"/v1/aircraft/{hx}/info")
-    if isinstance(ff, dict):
-        url = ff.get("photo_url") or ff.get("image_url") or ff.get("thumbnail")
-        if url:
-            result["url"] = url
-            result["photographer"] = ff.get("photographer")
+    result = {
+        "hex": hx, "url": None, "photographer": None,
+        "registration": None, "aircraft_type": None,
+        "proxy": f"/api/aircraft/{hx}/photo.jpg",
+    }
+    urls = [f"https://api.planespotters.net/pub/photos/hex/{hx}"]
+    if reg:
+        clean_reg = reg.strip().upper()
+        if clean_reg and not any(c in clean_reg for c in ("/", "\\", "?", "#")):
+            urls.append(f"https://api.planespotters.net/pub/photos/reg/{clean_reg}")
+    for ps_url in urls:
+        try:
+            r = await app.state.http.get(ps_url, timeout=2.0)
+            if r.status_code != 200:
+                continue
+            photos = (r.json() or {}).get("photos") or []
+            if not photos:
+                continue
+            p = photos[0]
+            # Small thumb first — tip paint, not gallery
+            thumb = p.get("thumbnail") or p.get("thumbnail_large") or {}
+            if thumb.get("src"):
+                result["url"] = thumb["src"]
+                result["photographer"] = p.get("photographer")
+            result["registration"] = p.get("reg") or p.get("registration")
+            result["aircraft_type"] = p.get("aircraft") or p.get("icao") or p.get("type")
+            if result["url"]:
+                break
+        except (httpx.HTTPError, ValueError):
+            continue
 
-    # 2. Fall back to Planespotters public API by hex (then registration)
-    if not result["url"]:
-        ps_urls = [f"https://api.planespotters.net/pub/photos/hex/{hx}"]
-        if reg:
-            clean_reg = reg.strip().upper()
-            if clean_reg and not any(c in clean_reg for c in ("/", "\\", "?", "#")):
-                ps_urls.append(f"https://api.planespotters.net/pub/photos/reg/{clean_reg}")
-        for ps_url in ps_urls:
-            try:
-                r = await app.state.http.get(ps_url, timeout=4.0)
-                if r.status_code == 200:
-                    photos = (r.json() or {}).get("photos") or []
-                    if photos:
-                        p = photos[0]
-                        thumb = p.get("thumbnail_large") or p.get("thumbnail") or {}
-                        if thumb.get("src"):
-                            result["url"] = thumb["src"]
-                            result["photographer"] = p.get("photographer")
-                            break
-            except (httpx.HTTPError, ValueError):
-                pass
-
-    if len(_PHOTO_CACHE) > 2000:
-        _PHOTO_CACHE.clear()
-    _PHOTO_CACHE[hx] = (now_ts, result)
+    # Don't cache empty meta long — UA/provider flaps shouldn't stick for 6h
+    if result.get("url"):
+        if len(_PHOTO_CACHE) > 2000:
+            _PHOTO_CACHE.clear()
+        _PHOTO_CACHE[hx] = (now_ts, result)
     return result
+
+@app.get("/api/aircraft/{hex_id}/photo.jpg")
+async def aircraft_photo_file(hex_id: str, reg: Optional[str] = None):
+    """Proxied JPEG on disk — hover hits localhost after first fetch."""
+    hx = hex_id.strip().lower()
+    if not hx or len(hx) > 16 or any(c in hx for c in ("/", "\\", "?", "#")):
+        raise HTTPException(422, "Invalid ICAO hex")
+    path = PHOTO_DIR / f"{hx}.jpg"
+    if path.exists() and path.stat().st_size > 100:
+        return FileResponse(
+            path, media_type="image/jpeg",
+            headers={"Cache-Control": "public, max-age=86400"},
+        )
+    meta = await aircraft_photo(hx, reg)
+    url = meta.get("url")
+    if not url:
+        raise HTTPException(404, "No photo")
+    try:
+        r = await app.state.http.get(url, timeout=4.0, follow_redirects=True)
+        r.raise_for_status()
+        path.write_bytes(r.content)
+    except (httpx.HTTPError, OSError) as exc:
+        raise HTTPException(502, f"Photo fetch failed: {exc}") from exc
+    return FileResponse(
+        path, media_type="image/jpeg",
+        headers={"Cache-Control": "public, max-age=86400"},
+    )
 
 @app.get("/api/aircraft/{hex_id}/history")
 def aircraft_history(hex_id: str, hours: int = 24):
