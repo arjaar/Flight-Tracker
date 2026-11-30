@@ -1,28 +1,28 @@
-"""Home Flight Radar – FastAPI backend v0.4.0
+"""Home Flight Radar – FastAPI backend v0.5.0
 
-New in this version
-───────────────────
-• /api/radar/my-location  – live "fetch my GPS/IP location" endpoint
-• /api/radar/nearby-me    – fetch aircraft within configurable radius of current location
-• /api/airports           – CRUD for saved airport codes (ICAO/IATA)
-• /api/radar/airport/{code} – live aircraft near an airport (radius configurable)
-• /api/eink/trmnl.png     – 800×480 B&W PNG for TRMNL OG
-• /api/eink/color.png     – 1200×1600 color PNG for Seeed E1004 (5-color palette)
-• /api/eink/current.png   – kept as monochrome fallback
-• All radii configurable from the UI (passed as query params or stored per location/airport)
+Fast path
+─────────
+• In-memory radar snapshots (collector writes; /api/radar/local + nearby serve without FreeFlight hop)
+• Parallel FreeFlight polls; e-ink render throttled (~2 min)
+• /api/trmnl.json – TRMNL private-plugin poll (aviation-monitor merge_variables shape)
+• World snapshot cached ~45s
 """
 
 import asyncio
 from contextlib import asynccontextmanager
 import math
 import os
+import re
+import time
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
+from threading import Lock
+from types import SimpleNamespace
 from typing import Optional, List
 
 import httpx
 from fastapi import FastAPI, HTTPException, Query
-from fastapi.responses import FileResponse, HTMLResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from PIL import Image, ImageDraw, ImageFont
@@ -47,11 +47,32 @@ EINK_RADIUS_NM     = float(os.getenv("EINK_RADIUS_NM", "30"))
 TRMNL_WIDTH        = int(os.getenv("TRMNL_WIDTH", "800"))
 TRMNL_HEIGHT       = int(os.getenv("TRMNL_HEIGHT", "480"))
 
-IMAGE_DIR = Path(os.getenv("IMAGE_DIR", "/app/data/images"))
+_default_img = Path("/app/data/images") if Path("/app").is_dir() else Path("./data/images")
+IMAGE_DIR = Path(os.getenv("IMAGE_DIR", str(_default_img)))
 IMAGE_DIR.mkdir(parents=True, exist_ok=True)
 LATEST_IMAGE       = IMAGE_DIR / "current.png"
 TRMNL_IMAGE        = IMAGE_DIR / "trmnl.png"
 COLOR_IMAGE        = IMAGE_DIR / "color.png"
+
+# In-memory radar snapshots — collector writes, API reads (ponytail: no Redis)
+_CACHE_LOCK = Lock()
+_LOCAL_CACHE: dict[int, dict] = {}          # location_id -> snapshot
+_NEARBY_CACHE: dict[str, tuple[float, dict]] = {}  # key -> (monotonic_ts, snapshot)
+_WORLD_CACHE: Optional[tuple[float, dict]] = None
+_WORLD_TTL = float(os.getenv("WORLD_CACHE_TTL", "45"))
+_NEARBY_TTL = float(os.getenv("NEARBY_CACHE_TTL", str(max(LOCAL_POLL_SECONDS, 15) + 5)))
+_EINK_EVERY = float(os.getenv("EINK_RENDER_SECONDS", str(max(LOCAL_POLL_SECONDS * 4, 120))))
+_last_eink_at = 0.0
+
+# Tiny airline map for TRMNL (full map lives in aviation-monitor Worker — YAGNI here)
+_AIRLINE_ICAO = {
+    "AAL": "American", "UAL": "United", "DAL": "Delta", "BAW": "British Airways",
+    "DLH": "Lufthansa", "AFR": "Air France", "KLM": "KLM", "UAE": "Emirates",
+    "QTR": "Qatar", "ETD": "Etihad", "SIA": "Singapore", "CPA": "Cathay",
+    "AIC": "Air India", "IGO": "IndiGo", "RYR": "Ryanair", "EZY": "easyJet",
+    "FDX": "FedEx", "UPS": "UPS", "SWA": "Southwest", "JBU": "JetBlue",
+    "THY": "Turkish", "QFA": "Qantas", "ACA": "Air Canada", "ANA": "All Nippon",
+}
 
 # ──────────────────────────────────────────────────────────────────────────────
 # Database
@@ -172,7 +193,7 @@ def normalize_aircraft(row: dict) -> dict:
         lon = None
     return {
         "hex":             str(row.get("hex") or row.get("icao24") or "").strip().lower(),
-        "callsign":        (row.get("callsign") or "").strip() or None,
+        "callsign":        (row.get("callsign") or row.get("flight") or "").strip() or None,
         "registration":    row.get("registration") or row.get("r") or None,
         "aircraft_type":   row.get("type") or row.get("t") or None,
         "latitude":        lat,
@@ -273,6 +294,86 @@ def bearing_deg(lat1, lon1, lat2, lon2):
         math.sin(math.radians(lat1))*math.cos(math.radians(lat2))*math.cos(math.radians(lon2-lon1))
     ))
 
+def compass_dir(lat1, lon1, lat2, lon2):
+    b = (bearing_deg(lat1, lon1, lat2, lon2) + 360) % 360
+    return ["N", "NE", "E", "SE", "S", "SW", "W", "NW"][round(b / 45) % 8]
+
+def airline_from_callsign(call: Optional[str]) -> str:
+    if not call:
+        return "Other"
+    clean = call.strip().upper()
+    m = re.match(r"^([A-Z]{3})", clean)
+    if m and m.group(1) in _AIRLINE_ICAO:
+        return _AIRLINE_ICAO[m.group(1)]
+    return m.group(1) if m else "Other"
+
+def _nearby_key(lat: float, lon: float, radius_nm: float) -> str:
+    return f"{lat:.3f}:{lon:.3f}:{radius_nm:g}"
+
+def _snapshot_from_rows(rows, lat: float, lon: float, radius_nm: float, name: str = "") -> dict:
+    ac = []
+    for row in rows:
+        a = normalize_aircraft(row)
+        if a["latitude"] is None or a["longitude"] is None:
+            continue
+        a["distance_nm"] = round(haversine_nm(lat, lon, a["latitude"], a["longitude"]), 1)
+        a["direction"] = compass_dir(lat, lon, a["latitude"], a["longitude"])
+        a["airline"] = airline_from_callsign(a.get("callsign"))
+        ac.append(a)
+    ac.sort(key=lambda x: x["distance_nm"] or 999)
+    return {
+        "count": len(ac),
+        "aircraft": ac,
+        "center": {"lat": lat, "lon": lon},
+        "radius_nm": radius_nm,
+        "name": name,
+        "updated_at": now_utc().isoformat(),
+        "source": "cache",
+    }
+
+def _put_nearby_cache(lat, lon, radius_nm, snap: dict):
+    with _CACHE_LOCK:
+        _NEARBY_CACHE[_nearby_key(lat, lon, radius_nm)] = (time.monotonic(), snap)
+        if len(_NEARBY_CACHE) > 64:
+            oldest = sorted(_NEARBY_CACHE.items(), key=lambda kv: kv[1][0])[:32]
+            for k, _ in oldest:
+                _NEARBY_CACHE.pop(k, None)
+
+def _get_nearby_cache(lat, lon, radius_nm) -> Optional[dict]:
+    key = _nearby_key(lat, lon, radius_nm)
+    with _CACHE_LOCK:
+        hit = _NEARBY_CACHE.get(key)
+    if not hit:
+        return None
+    ts, snap = hit
+    return snap if (time.monotonic() - ts) <= _NEARBY_TTL else None
+
+def _trmnl_merge_variables(snap: dict) -> dict:
+    """Shape matching Trmnl-Aviation-monitor Worker.js merge_variables."""
+    flights = []
+    for a in (snap.get("aircraft") or [])[:5]:
+        flights.append({
+            "callsign": (a.get("callsign") or a.get("hex") or "").strip(),
+            "airline": a.get("airline") or airline_from_callsign(a.get("callsign")),
+            "aircraftType": a.get("aircraft_type") or "Unknown",
+            "description": a.get("aircraft_type") or "Unknown Aircraft",
+            "altitude": int(a["altitude_ft"]) if a.get("altitude_ft") is not None else 0,
+            "speed": int(round(a["ground_speed_kt"])) if a.get("ground_speed_kt") is not None else 0,
+            "heading": int(a["track"]) if a.get("track") is not None else 0,
+            "verticalSpeed": 0,
+            "distance": a.get("distance_nm") or 0,
+            "direction": a.get("direction") or "—",
+            "lat": a.get("latitude"),
+            "lon": a.get("longitude"),
+            "origin_full": "---",
+            "destination_full": "---",
+        })
+    return {
+        "timestamp": now_utc().strftime("%H:%M"),
+        "aircraft_count": snap.get("count", len(flights)),
+        "flights": flights,
+    }
+
 def _load_font(size, bold=False):
     names = ["DejaVuSans-Bold.ttf", "DejaVuSans.ttf"] if bold else ["DejaVuSans.ttf"]
     for name in names:
@@ -286,8 +387,35 @@ def _load_font(size, bold=False):
 # E-ink renderers
 # ──────────────────────────────────────────────────────────────────────────────
 
+def _rows_from_snap(snap: dict):
+    """Convert cached aircraft dicts to (dist, ac_ns, obs_ns) for e-ink renderers."""
+    result = []
+    for a in snap.get("aircraft") or []:
+        if a.get("latitude") is None or a.get("longitude") is None:
+            continue
+        ac = SimpleNamespace(
+            hex=a.get("hex"), callsign=a.get("callsign"), registration=a.get("registration"),
+            aircraft_type=a.get("aircraft_type"), military=bool(a.get("military")),
+        )
+        o = SimpleNamespace(
+            latitude=a["latitude"], longitude=a["longitude"],
+            altitude_ft=a.get("altitude_ft"), ground_speed_kt=a.get("ground_speed_kt"),
+            track=a.get("track"), on_ground=bool(a.get("on_ground")),
+        )
+        result.append((a.get("distance_nm") or 0.0, ac, o))
+    return result
+
 def _query_aircraft_for_loc(loc_lat, loc_lon, radius_nm, location_id=None):
-    """Return sorted list of (dist_nm, Aircraft, Observation) for a centre."""
+    """Prefer in-memory snapshot; fall back to DB latest observations."""
+    if location_id is not None:
+        with _CACHE_LOCK:
+            snap = _LOCAL_CACHE.get(location_id)
+        if snap:
+            return _rows_from_snap(snap)
+    cached = _get_nearby_cache(loc_lat, loc_lon, radius_nm)
+    if cached:
+        return _rows_from_snap(cached)
+
     with Session() as db:
         if location_id is not None:
             obs_rows = db.scalars(select(Observation).where(
@@ -358,73 +486,78 @@ def render_eink_mono(loc):
 
 
 def render_trmnl(loc):
-    """TRMNL OG – 800×480 strict B&W e-paper PNG."""
+    """TRMNL OG 800×480 B&W — closest-flight hero layout (aviation-monitor inspired)."""
     W, H = TRMNL_WIDTH, TRMNL_HEIGHT
-    img  = Image.new("1", (W, H), 1)   # 1-bit: 1=white, 0=black
-    d    = ImageDraw.Draw(img)
+    img = Image.new("1", (W, H), 1)  # 1=white, 0=black
+    d = ImageDraw.Draw(img)
 
-    font_title  = _load_font(28, bold=True)
-    font_sub    = _load_font(16)
-    font_body   = _load_font(13)
-    font_tiny   = _load_font(11)
+    font_hdr = _load_font(16, bold=True)
+    font_cs = _load_font(64, bold=True)
+    font_air = _load_font(18, bold=True)
+    font_metric = _load_font(36, bold=True)
+    font_label = _load_font(12, bold=True)
+    font_small = _load_font(14)
+    font_tiny = _load_font(11)
 
     aircraft = _query_aircraft_for_loc(loc.latitude, loc.longitude, loc.radius_nm, loc.id)
+    ts = now_utc().strftime("%H:%M")
 
-    # Header bar
-    d.rectangle((0, 0, W, 44), fill=0)
-    d.text((12, 7), "✈ FLIGHT RADAR", fill=1, font=font_title)
-    ts = now_utc().strftime("%H:%M UTC")
-    d.text((W-85, 14), ts, fill=1, font=font_sub)
+    # Header
+    d.rectangle((0, 0, W, 36), fill=0)
+    d.text((12, 8), "PROXIMATE TRAFFIC", fill=1, font=font_hdr)
+    d.text((W - 150, 8), f"{ts}  |  {len(aircraft)} A/C", fill=1, font=font_hdr)
 
-    d.line((0, 44, W, 44), fill=0, width=2)
+    if not aircraft:
+        d.text((W // 2 - 90, H // 2 - 10), "SCANNING SKY...", fill=0, font=font_air)
+        img.save(TRMNL_IMAGE, format="PNG")
+        return
 
-    # Radar scope – left half
-    cx, cy = 190, 270
-    scope_r = 180
-    for frac in (0.33, 0.67, 1.0):
-        rr = int(scope_r*frac)
-        d.ellipse((cx-rr, cy-rr, cx+rr, cy+rr), outline=0, width=1)
-    d.line((cx-scope_r, cy, cx+scope_r, cy), fill=0, width=1)
-    d.line((cx, cy-scope_r, cx, cy+scope_r), fill=0, width=1)
-    d.ellipse((cx-5, cy-5, cx+5, cy+5), fill=0)
+    dist, a, o = aircraft[0]
+    cs = (a.callsign or a.registration or a.hex or "?").strip().upper()[:8]
+    airline = airline_from_callsign(a.callsign)
+    typ = (a.aircraft_type or "—").upper()[:10]
+    direction = compass_dir(loc.latitude, loc.longitude, o.latitude, o.longitude)
+    alt = int(o.altitude_ft) if o.altitude_ft is not None else 0
+    spd = int(o.ground_speed_kt) if o.ground_speed_kt is not None else 0
+    hdg = int(o.track) if o.track is not None else 0
 
-    # Location label below scope
-    d.text((cx-70, cy+scope_r+6), f"{loc.name[:14]}  {loc.radius_nm:g} NM", fill=0, font=font_tiny)
+    # Hero callsign + distance/direction
+    d.text((16, 48), cs, fill=0, font=font_cs)
+    d.text((W - 170, 55), f"{dist:.1f} NM", fill=0, font=font_air)
+    d.rectangle((W - 70, 85, W - 16, 112), fill=0)
+    d.text((W - 58, 90), direction, fill=1, font=font_air)
 
-    for dist, a, o in aircraft:
-        brg = bearing_deg(loc.latitude, loc.longitude, o.latitude, o.longitude)
-        rr  = min(scope_r, scope_r * dist / max(loc.radius_nm, 1))
-        ang = math.radians(brg)
-        px  = cx + rr*math.sin(ang)
-        py  = cy - rr*math.cos(ang)
-        d.ellipse((px-4, py-4, px+4, py+4), fill=0)
+    d.text((16, 120), f"{airline}  ·  {typ}", fill=0, font=font_air)
+    d.text((16, 148), f"{loc.name[:22]}  ·  {loc.radius_nm:g} NM radius", fill=0, font=font_tiny)
 
-    # Divider
-    d.line((cx+scope_r+14, 50, cx+scope_r+14, H-10), fill=0, width=1)
+    # Next closest (compact)
+    y = 172
+    d.line((16, y, W - 16, y), fill=0, width=1)
+    y += 8
+    for dist_i, ai, oi in aircraft[1:5]:
+        csi = (ai.callsign or ai.registration or ai.hex or "?").upper()[:8]
+        alti = f"{int(oi.altitude_ft):,}" if oi.altitude_ft is not None else "—"
+        spdi = f"{int(oi.ground_speed_kt)}" if oi.ground_speed_kt is not None else "—"
+        diri = compass_dir(loc.latitude, loc.longitude, oi.latitude, oi.longitude)
+        d.text((16, y), f"{csi:<8}  {dist_i:>5.1f}nm  {diri:<2}  {alti:>7}ft  {spdi:>4}kt", fill=0, font=font_small)
+        y += 22
 
-    # Aircraft table – right panel
-    tx = cx + scope_r + 24
-    d.text((tx, 52), f"AIRCRAFT IN RANGE: {len(aircraft)}", fill=0, font=font_sub)
-    d.line((tx, 72, W-10, 72), fill=0, width=1)
-
-    hdr = f"{'CALLSIGN':<10} {'NM':>5} {'ALT':>7} {'KT':>5}"
-    d.text((tx, 76), hdr, fill=0, font=font_tiny)
-
-    row_y = 92
-    row_h = 18
-    for dist, a, o in aircraft[:18]:
-        if row_y + row_h > H - 20:
-            break
-        cs  = (a.callsign or a.registration or a.hex).upper()[:9]
-        alt = f"{int(o.altitude_ft):,}" if o.altitude_ft is not None else "—"
-        spd = f"{int(o.ground_speed_kt)}" if o.ground_speed_kt is not None else "—"
-        line = f"{cs:<10} {dist:>5.1f} {alt:>7} {spd:>5}"
-        d.text((tx, row_y), line, fill=0, font=font_tiny)
-        row_y += row_h
-
-    # Footer
-    d.line((0, H-18, W, H-18), fill=0, width=1)
-    d.text((12, H-16), f"HOME FLIGHT RADAR  |  {loc.name}  |  {now_utc().strftime('%Y-%m-%d %H:%M UTC')}", fill=0, font=font_tiny)
+    # Footer metrics bar (alt / spd / hdg) — aviation-monitor style
+    foot_h = 100
+    d.rectangle((0, H - foot_h, W, H), fill=0)
+    d.rectangle((2, H - foot_h + 2, W - 2, H - 2), fill=1)
+    col_w = W // 3
+    for i, (label, val, unit) in enumerate((
+        ("ALTITUDE", str(alt), "ft"),
+        ("SPEED", str(spd), "kts"),
+        ("HEADING", str(hdg), "°"),
+    )):
+        cx = i * col_w + col_w // 2
+        d.text((cx - 36, H - foot_h + 10), label, fill=0, font=font_label)
+        d.text((cx - 50, H - foot_h + 32), val, fill=0, font=font_metric)
+        d.text((cx + 40, H - foot_h + 48), unit, fill=0, font=font_tiny)
+        if i < 2:
+            d.line((col_w * (i + 1), H - foot_h + 8, col_w * (i + 1), H - 8), fill=0, width=1)
 
     img.save(TRMNL_IMAGE, format="PNG")
 
@@ -560,49 +693,81 @@ def prune_retained_data():
 # Background collector
 # ──────────────────────────────────────────────────────────────────────────────
 async def collector():
-    await asyncio.sleep(5)
-    async with httpx.AsyncClient() as client:
+    global _last_eink_at, _WORLD_CACHE
+    await asyncio.sleep(2)
+    async with httpx.AsyncClient(timeout=httpx.Timeout(20, connect=5)) as client:
         last_world = 0.0
         last_prune = 0.0
         while True:
             try:
                 with Session() as db:
-                    locations  = db.scalars(select(Location).order_by(desc(Location.is_primary), Location.id)).all()
-                    airports   = db.scalars(select(Airport).where(Airport.enabled.is_(True))).all()
-                    favorites  = set(db.scalars(select(Aircraft.hex).where(Aircraft.favorite.is_(True))).all())
+                    locations = db.scalars(select(Location).order_by(desc(Location.is_primary), Location.id)).all()
+                    airports = db.scalars(select(Airport).where(Airport.enabled.is_(True))).all()
+                    favorites = set(db.scalars(select(Aircraft.hex).where(Aircraft.favorite.is_(True))).all())
 
-                # Poll each saved location
-                for loc in locations:
-                    payload = await fetch_json(client, "/v1/flights/nearby", {
+                # Parallel FreeFlight fetches (save_rows stays serial — DB)
+                loc_tasks = [
+                    fetch_json(client, "/v1/flights/nearby", {
                         "lat": loc.latitude, "lon": loc.longitude, "radius_nm": loc.radius_nm
                     })
-                    save_rows(rows_from_payload(payload), location_id=loc.id)
+                    for loc in locations
+                ]
+                ap_ready = [ap for ap in airports if ap.latitude is not None and ap.longitude is not None]
+                ap_tasks = [
+                    fetch_json(client, "/v1/flights/nearby", {
+                        "lat": ap.latitude, "lon": ap.longitude, "radius_nm": ap.radius_nm
+                    })
+                    for ap in ap_ready
+                ]
+                fetched = await asyncio.gather(*(loc_tasks + ap_tasks), return_exceptions=True)
+                loc_payloads = fetched[:len(locations)]
+                ap_payloads = fetched[len(locations):]
 
-                # Poll each enabled airport (using its cached coords)
-                for ap in airports:
-                    if ap.latitude is not None and ap.longitude is not None:
-                        payload = await fetch_json(client, "/v1/flights/nearby", {
-                            "lat": ap.latitude, "lon": ap.longitude, "radius_nm": ap.radius_nm
-                        })
-                        save_rows(rows_from_payload(payload), location_id=None)
+                for loc, payload in zip(locations, loc_payloads):
+                    if isinstance(payload, Exception) or payload is None:
+                        continue
+                    rows = rows_from_payload(payload)
+                    save_rows(rows, location_id=loc.id)
+                    snap = _snapshot_from_rows(rows, loc.latitude, loc.longitude, loc.radius_nm, loc.name)
+                    with _CACHE_LOCK:
+                        _LOCAL_CACHE[loc.id] = snap
+                    _put_nearby_cache(loc.latitude, loc.longitude, loc.radius_nm, snap)
 
-                # Worldwide favourites snapshot
-                loop_time = asyncio.get_running_loop().time()
+                for ap, payload in zip(ap_ready, ap_payloads):
+                    if isinstance(payload, Exception) or payload is None:
+                        continue
+                    rows = rows_from_payload(payload)
+                    save_rows(rows, location_id=None)
+                    snap = _snapshot_from_rows(rows, ap.latitude, ap.longitude, ap.radius_nm, ap.code or "")
+                    _put_nearby_cache(ap.latitude, ap.longitude, ap.radius_nm, snap)
+
+                loop_time = time.monotonic()
                 if loop_time - last_world >= WORLD_POLL_SECONDS:
-                    payload    = await fetch_json(client, "/v1/flights/world")
+                    payload = await fetch_json(client, "/v1/flights/world")
                     world_rows = rows_from_payload(payload)
+                    if payload is not None:
+                        normalized = [normalize_aircraft(x) for x in world_rows]
+                        with _CACHE_LOCK:
+                            _WORLD_CACHE = (loop_time, {
+                                "count": len(world_rows),
+                                "aircraft": normalized,
+                                "source": "FreeFlight world snapshot",
+                                "updated_at": now_utc().isoformat(),
+                            })
                     if favorites and world_rows:
-                        filtered = [r for r in world_rows
-                                    if str(r.get("hex") or r.get("icao24") or "").lower() in favorites]
+                        filtered = [
+                            r for r in world_rows
+                            if str(r.get("hex") or r.get("icao24") or "").lower() in favorites
+                        ]
                         save_rows(filtered, location_id=None, favorites_only=True)
                     last_world = loop_time
 
-                # Render e-ink images
-                if locations:
+                # Throttle e-ink PNG render (devices poll slowly; PNGs are expensive)
+                if locations and (loop_time - _last_eink_at) >= _EINK_EVERY:
                     primary = next((l for l in locations if l.is_primary), locations[0])
                     await asyncio.to_thread(render_eink, primary)
+                    _last_eink_at = loop_time
 
-                # Prune hourly
                 if loop_time - last_prune >= 3600:
                     prune_retained_data()
                     last_prune = loop_time
@@ -633,8 +798,10 @@ async def lifespan(app: FastAPI):
         await asyncio.gather(task, return_exceptions=True)
         await app.state.http.aclose()
 
-app = FastAPI(title="Home Flight Radar", version="0.4.0", lifespan=lifespan)
-app.mount("/static", StaticFiles(directory="/app/static"), name="static")
+_STATIC_DIR = Path(os.getenv("STATIC_DIR", "/app/static" if Path("/app/static").is_dir() else str(Path(__file__).resolve().parent.parent / "static")))
+
+app = FastAPI(title="Home Flight Radar", version="0.5.0", lifespan=lifespan)
+app.mount("/static", StaticFiles(directory=str(_STATIC_DIR)), name="static")
 
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -642,7 +809,7 @@ app.mount("/static", StaticFiles(directory="/app/static"), name="static")
 # ──────────────────────────────────────────────────────────────────────────────
 @app.get("/", response_class=HTMLResponse)
 def index():
-    return FileResponse("/app/static/index.html")
+    return FileResponse(str(_STATIC_DIR / "index.html"))
 
 @app.get("/health")
 def health():
@@ -665,14 +832,54 @@ async def providers():
 # Radar endpoints
 # ──────────────────────────────────────────────────────────────────────────────
 @app.get("/api/radar/world")
-async def world(limit: int = Query(15000, ge=1, le=20000)):
+async def world(limit: int = Query(3000, ge=1, le=20000)):
+    global _WORLD_CACHE
+    now_m = time.monotonic()
+    with _CACHE_LOCK:
+        hit = _WORLD_CACHE
+    if hit and (now_m - hit[0]) <= _WORLD_TTL:
+        cached = hit[1]
+        ac = cached["aircraft"][:limit]
+        return {**cached, "aircraft": ac, "returned": len(ac), "source": "memory cache"}
+
     payload = await fetch_json(app.state.http, "/v1/flights/world")
     if payload is None:
+        if hit:
+            ac = hit[1]["aircraft"][:limit]
+            return {**hit[1], "aircraft": ac, "returned": len(ac), "source": "stale cache"}
         raise HTTPException(503, "FreeFlight world data unavailable")
-    rows       = rows_from_payload(payload)
-    normalized = [normalize_aircraft(x) for x in rows[:limit]]
-    return {"count": len(rows), "aircraft": normalized,
-            "source": "FreeFlight world snapshot", "updated_at": now_utc().isoformat()}
+    rows = rows_from_payload(payload)
+    normalized = [normalize_aircraft(x) for x in rows]
+    snap = {
+        "count": len(rows),
+        "aircraft": normalized,
+        "source": "FreeFlight world snapshot",
+        "updated_at": now_utc().isoformat(),
+    }
+    with _CACHE_LOCK:
+        _WORLD_CACHE = (now_m, snap)
+    ac = normalized[:limit]
+    return {**snap, "aircraft": ac, "returned": len(ac)}
+
+@app.get("/api/radar/local")
+def radar_local(location_id: Optional[int] = None):
+    """Instant local radar from collector snapshot (no FreeFlight round-trip)."""
+    with _CACHE_LOCK:
+        if location_id is not None and location_id in _LOCAL_CACHE:
+            return _LOCAL_CACHE[location_id]
+        snaps = list(_LOCAL_CACHE.values())
+    if location_id is None and snaps:
+        # Prefer primary location snap if present
+        with Session() as db:
+            primary = db.scalars(select(Location).order_by(desc(Location.is_primary), Location.id)).first()
+        if primary and primary.id in _LOCAL_CACHE:
+            with _CACHE_LOCK:
+                return _LOCAL_CACHE[primary.id]
+        with _CACHE_LOCK:
+            # first cached location
+            if _LOCAL_CACHE:
+                return next(iter(_LOCAL_CACHE.values()))
+    raise HTTPException(503, "Local radar cache empty — wait for first collector poll")
 
 @app.get("/api/radar/nearby")
 async def nearby(
@@ -680,11 +887,17 @@ async def nearby(
     lon:       float = Query(ge=-180, le=180),
     radius_nm: float = Query(50, ge=1, le=500),
 ):
+    cached = _get_nearby_cache(lat, lon, radius_nm)
+    if cached:
+        return cached
     payload = await fetch_json(app.state.http, "/v1/flights/nearby",
                                {"lat": lat, "lon": lon, "radius_nm": radius_nm})
     if payload is None:
         raise HTTPException(503, "FreeFlight nearby data unavailable")
-    return payload
+    snap = _snapshot_from_rows(rows_from_payload(payload), lat, lon, radius_nm)
+    snap["source"] = "live"
+    _put_nearby_cache(lat, lon, radius_nm, snap)
+    return snap
 
 @app.get("/api/radar/my-location")
 async def my_location():
@@ -714,21 +927,18 @@ async def nearby_me(
     lon:       float = Query(ge=-180, le=180),
     radius_nm: float = Query(50, ge=1, le=500),
 ):
-    """Live aircraft within radius_nm of the supplied coordinates (browser geolocation or IP)."""
+    """Aircraft within radius_nm — memory cache first, then live FreeFlight."""
+    cached = _get_nearby_cache(lat, lon, radius_nm)
+    if cached:
+        return cached
     payload = await fetch_json(app.state.http, "/v1/flights/nearby",
                                {"lat": lat, "lon": lon, "radius_nm": radius_nm})
     if payload is None:
         raise HTTPException(503, "FreeFlight nearby data unavailable")
-    rows = rows_from_payload(payload)
-    ac   = []
-    for row in rows:
-        a = normalize_aircraft(row)
-        if a["latitude"] is not None and a["longitude"] is not None:
-            a["distance_nm"] = round(haversine_nm(lat, lon, a["latitude"], a["longitude"]), 1)
-            ac.append(a)
-    ac.sort(key=lambda x: x["distance_nm"] or 999)
-    return {"count": len(ac), "aircraft": ac, "center": {"lat": lat, "lon": lon},
-            "radius_nm": radius_nm, "updated_at": now_utc().isoformat()}
+    snap = _snapshot_from_rows(rows_from_payload(payload), lat, lon, radius_nm)
+    snap["source"] = "live"
+    _put_nearby_cache(lat, lon, radius_nm, snap)
+    return snap
 
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -832,19 +1042,15 @@ async def aircraft_near_airport(
     if lat is None or lon is None:
         raise HTTPException(404, f"Could not resolve coordinates for airport {code}. "
                                  "Save it with explicit lat/lon via POST /api/airports.")
+    cached = _get_nearby_cache(lat, lon, radius_nm)
+    if cached:
+        return {"airport": code, "name": name, **cached, "source": cached.get("source", "cache")}
     nearby_payload = await fetch_json(app.state.http, "/v1/flights/nearby",
                                       {"lat": lat, "lon": lon, "radius_nm": radius_nm})
-    rows = rows_from_payload(nearby_payload or {})
-    ac   = []
-    for row in rows:
-        a = normalize_aircraft(row)
-        if a["latitude"] is not None and a["longitude"] is not None:
-            a["distance_nm"] = round(haversine_nm(lat, lon, a["latitude"], a["longitude"]), 1)
-            ac.append(a)
-    ac.sort(key=lambda x: x["distance_nm"] or 999)
-    return {"airport": code, "name": name, "count": len(ac), "aircraft": ac,
-            "center": {"lat": lat, "lon": lon}, "radius_nm": radius_nm,
-            "updated_at": now_utc().isoformat()}
+    snap = _snapshot_from_rows(rows_from_payload(nearby_payload or {}), lat, lon, radius_nm, name or code)
+    snap["source"] = "live"
+    _put_nearby_cache(lat, lon, radius_nm, snap)
+    return {"airport": code, "name": name, **snap}
 
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -1002,22 +1208,47 @@ def _ensure_images():
         render_eink(loc)
     return loc
 
+_EINK_HEADERS = {"Cache-Control": "public, max-age=30"}
+
+@app.get("/api/trmnl.json")
+def trmnl_json():
+    """TRMNL private-plugin poller payload (merge_variables shape from aviation-monitor)."""
+    loc = _get_primary_loc()
+    snap = None
+    if loc:
+        with _CACHE_LOCK:
+            snap = _LOCAL_CACHE.get(loc.id)
+        if not snap:
+            snap = _get_nearby_cache(loc.latitude, loc.longitude, loc.radius_nm)
+    if not snap:
+        with _CACHE_LOCK:
+            snap = next(iter(_LOCAL_CACHE.values()), None)
+    if not snap:
+        return JSONResponse(
+            {"merge_variables": {"timestamp": now_utc().strftime("%H:%M"), "aircraft_count": 0, "flights": []}},
+            headers={"Cache-Control": "public, max-age=15"},
+        )
+    return JSONResponse(
+        {"merge_variables": _trmnl_merge_variables(snap)},
+        headers={"Cache-Control": "public, max-age=15"},
+    )
+
 @app.get("/api/eink/current.png")
 def eink_image():
     if not LATEST_IMAGE.exists():
         _ensure_images()
     if not LATEST_IMAGE.exists():
         raise HTTPException(404, "No e-ink image yet. Add a location first.")
-    return FileResponse(LATEST_IMAGE, media_type="image/png", headers={"Cache-Control": "no-store"})
+    return FileResponse(LATEST_IMAGE, media_type="image/png", headers=_EINK_HEADERS)
 
 @app.get("/api/eink/trmnl.png")
 def trmnl_image():
-    """800×480 B&W PNG for TRMNL OG e-paper device."""
+    """800×480 B&W PNG for TRMNL OG e-paper / BYOD."""
     if not TRMNL_IMAGE.exists():
         _ensure_images()
     if not TRMNL_IMAGE.exists():
         raise HTTPException(404, "No TRMNL image yet. Add a location first.")
-    return FileResponse(TRMNL_IMAGE, media_type="image/png", headers={"Cache-Control": "no-store"})
+    return FileResponse(TRMNL_IMAGE, media_type="image/png", headers=_EINK_HEADERS)
 
 @app.get("/api/eink/color.png")
 def color_image():
@@ -1026,17 +1257,20 @@ def color_image():
         _ensure_images()
     if not COLOR_IMAGE.exists():
         raise HTTPException(404, "No color e-ink image yet. Add a location first.")
-    return FileResponse(COLOR_IMAGE, media_type="image/png", headers={"Cache-Control": "no-store"})
+    return FileResponse(COLOR_IMAGE, media_type="image/png", headers=_EINK_HEADERS)
 
 @app.post("/api/eink/render")
 def eink_render():
+    global _last_eink_at
     loc = _get_primary_loc()
     if not loc:
         raise HTTPException(400, "Add a location first")
     render_eink(loc)
+    _last_eink_at = time.monotonic()
     return {
         "rendered": True,
         "mono_url":  "/api/eink/current.png",
         "trmnl_url": "/api/eink/trmnl.png",
         "color_url": "/api/eink/color.png",
+        "trmnl_json": "/api/trmnl.json",
     }

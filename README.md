@@ -116,18 +116,18 @@ Saved and enabled airports are polled every 30 seconds alongside your named loca
 
 ### 5a. TRMNL OG (800×480 e-paper)
 
-Image endpoint:
+**BYOD / image URL:**
 ```
 http://<HOST_IP>:8011/api/eink/trmnl.png
 ```
 
-Configure TRMNL BYOD or your firmware to fetch this URL. Recommended poll interval: **5–10 minutes**.
+**Private plugin (JSON poller, aviation-monitor shape):**
+```
+http://<HOST_IP>:8011/api/trmnl.json
+```
+Paste `trmnl/Full.html` into the TRMNL plugin Markup field. Recommended poll: **5–10 minutes**.
 
-The image is a strict 1-bit (black/white) PNG:
-- Header bar with title and UTC time
-- Radar scope (left half) with concentric range rings and aircraft dots
-- Aircraft table (right half) with callsign, distance, altitude, speed
-- Up to 18 aircraft rows
+PNG layout (1-bit): closest-flight hero (callsign, airline, distance, direction) + next-4 list + alt/spd/hdg footer.
 
 ### 5b. Seeed E1004 / color e-paper (1200×1600, 5-color)
 
@@ -175,9 +175,11 @@ Or use the **E-Ink** tab in the browser UI → **🖥 Render all images now**.
 
 | Method | Path | Description |
 |---|---|---|
-| GET | `/api/radar/world` | Live global aircraft snapshot |
-| GET | `/api/radar/nearby?lat=&lon=&radius_nm=` | Live aircraft near a point |
-| GET | `/api/radar/nearby-me?lat=&lon=&radius_nm=` | Same but adds computed distance |
+| GET | `/api/radar/world` | Global snapshot (memory-cached ~45s) |
+| GET | `/api/radar/local` | Instant local radar from collector cache |
+| GET | `/api/radar/nearby?lat=&lon=&radius_nm=` | Nearby aircraft (cache then live) |
+| GET | `/api/radar/nearby-me?lat=&lon=&radius_nm=` | Same + distance/direction |
+| GET | `/api/trmnl.json` | TRMNL plugin JSON (`merge_variables`) |
 | GET | `/api/radar/my-location` | IP-geolocation (city, lat, lon) |
 | GET | `/api/radar/airport/{code}?radius_nm=` | Live aircraft near airport |
 | GET | `/api/locations` | Saved locations list |

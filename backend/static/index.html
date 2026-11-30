@@ -310,11 +310,13 @@ button:hover,.btn:hover{border-color:var(--accent);background:#1a3348}
         </div>
       </div>
       <div id="eink-trmnl" class="hidden">
-        <p class="muted" style="font-size:11px">800×480 · B&W · /api/eink/trmnl.png · <b>TRMNL OG</b></p>
+        <p class="muted" style="font-size:11px">BYOD PNG: /api/eink/trmnl.png · Plugin JSON: /api/trmnl.json</p>
         <img id="img-trmnl" class="eink-preview" src="" alt="TRMNL e-ink">
         <div class="row" style="margin-top:6px">
-          <a href="/api/eink/trmnl.png" target="_blank"><button>Open full-size</button></a>
-          <button onclick="copyUrl('/api/eink/trmnl.png')">Copy URL</button>
+          <a href="/api/eink/trmnl.png" target="_blank"><button>Open PNG</button></a>
+          <button onclick="copyUrl('/api/eink/trmnl.png')">Copy PNG URL</button>
+          <a href="/api/trmnl.json" target="_blank"><button>Open JSON</button></a>
+          <button onclick="copyUrl('/api/trmnl.json')">Copy JSON URL</button>
         </div>
       </div>
       <div id="eink-color" class="hidden">
@@ -535,7 +537,7 @@ async function refresh(){
   try{
     let payload;
     if(mode==='world'){
-      payload = await api('/api/radar/world');
+      payload = await api('/api/radar/world?limit=3000');
       circleLayer.clearLayers();
     } else if(mode==='local'){
       if(!locations.length) await loadLocations();
@@ -549,7 +551,12 @@ async function refresh(){
       } else {
         if(lastCenteredMode!=='local'){ map.setView([loc.latitude,loc.longitude],9); lastCenteredMode='local'; }
         drawCircle(loc.latitude, loc.longitude, loc.radius_nm);
-        payload = await api(`/api/radar/nearby?lat=${loc.latitude}&lon=${loc.longitude}&radius_nm=${loc.radius_nm}`);
+        // Memory snapshot from collector — no FreeFlight hop
+        try {
+          payload = await api(`/api/radar/local?location_id=${loc.id}`);
+        } catch(_) {
+          payload = await api(`/api/radar/nearby?lat=${loc.latitude}&lon=${loc.longitude}&radius_nm=${loc.radius_nm}`);
+        }
       }
     } else if(mode==='me'){
       if(myLat==null){ await fetchMyLocation(); return; }

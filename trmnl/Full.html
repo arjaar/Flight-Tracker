@@ -1,0 +1,82 @@
+{% comment %}
+  TRMNL private-plugin markup for Home Flight Radar.
+  Poller URL: http://<HOST>:8011/api/trmnl.json
+  Inspired by Trmnl-Aviation-monitor Templates/Full.html
+{% endcomment %}
+<style>
+  html, body { margin: 0; padding: 0; width: 100%; height: 100%; box-sizing: border-box; overflow: hidden; }
+  .trmnl-screen {
+    width: 100%; height: 100%; font-family: 'Helvetica Neue', Helvetica, Arial, sans-serif;
+    display: flex; flex-direction: column; background: white; position: absolute; top: 0; left: 0;
+  }
+  .header {
+    background: black; color: white; padding: 6px 15px; display: flex;
+    justify-content: space-between; align-items: center; font-weight: 800;
+    font-size: 14px; letter-spacing: 0.5px; text-transform: uppercase; flex-shrink: 0;
+  }
+  .top-section { padding: 10px 15px; flex-grow: 1; display: flex; flex-direction: column; justify-content: center; overflow: hidden; }
+  .row-1, .row-2, .row-3 { display: flex; justify-content: space-between; align-items: flex-start; width: 100%; }
+  .row-1 { margin-bottom: 5px; }
+  .row-2 { margin-bottom: 20px; }
+  .callsign { font-size: 90px; font-weight: 900; letter-spacing: -3px; color: black; line-height: 0.85; margin-top: -5px; width: 55%; }
+  .dist-side { text-align: right; width: 40%; }
+  .dist-val { font-size: 28px; font-weight: 800; }
+  .direction-box { background: black; color: white; font-weight: 900; padding: 3px 8px; font-size: 20px; display: inline-block; margin-top: 6px; }
+  .aircraft-info { font-size: 18px; font-weight: 900; text-transform: uppercase; color: black; line-height: 1.2; }
+  .ac-type { font-size: 14px; font-weight: 900; display: block; }
+  .row-3 { align-items: center; border-top: 2px solid #eee; padding-top: 10px; }
+  .unit-sm { font-size: 16px; color: #444; font-weight: 700; }
+  .footer-grid { background: #E0E0E0; border-top: 4px solid black; display: flex; height: 110px; flex-shrink: 0; }
+  .data-col { flex: 1; display: flex; flex-direction: column; justify-content: center; align-items: center; border-right: 2px solid #ccc; }
+  .data-col:last-child { border-right: none; }
+  .data-label { font-size: 12px; font-weight: 800; text-transform: uppercase; color: #666; margin-bottom: 2px; }
+  .data-val { font-size: 48px; font-weight: 900; color: black; letter-spacing: -2px; line-height: 1; }
+  .data-unit { font-size: 16px; font-weight: 700; color: #444; margin-left: 2px; }
+  .no-signal { width: 100%; height: 100%; display: flex; justify-content: center; align-items: center; font-size: 24px; font-weight: 800; color: #888; }
+</style>
+
+{% assign flight = merge_variables.flights | first %}
+
+<div class="trmnl-screen">
+  <div class="header">
+    <span>PROXIMATE TRAFFIC</span>
+    <span>{{ merge_variables.timestamp }} | {{ merge_variables.aircraft_count }} A/C</span>
+  </div>
+
+  <div class="top-section">
+    {% if flight %}
+      <div class="row-1">
+        <span class="callsign">{{ flight.callsign }}</span>
+        <div class="dist-side">
+          <div class="dist-val">{{ flight.distance }}<span class="unit-sm">nm</span></div>
+          <span class="direction-box">{{ flight.direction | default: "--" }}</span>
+        </div>
+      </div>
+      <div class="row-2">
+        <div class="aircraft-info">
+          <span>{{ flight.airline }}</span>
+          <span class="ac-type">{{ flight.description | default: flight.aircraftType }}</span>
+        </div>
+      </div>
+    {% else %}
+      <div class="no-signal">SCANNING SKY...</div>
+    {% endif %}
+  </div>
+
+  <div class="footer-grid">
+    {% if flight %}
+      <div class="data-col">
+        <span class="data-label">Altitude</span>
+        <div><span class="data-val">{{ flight.altitude }}</span><span class="data-unit">ft</span></div>
+      </div>
+      <div class="data-col">
+        <span class="data-label">Speed</span>
+        <div><span class="data-val">{{ flight.speed }}</span><span class="data-unit">kts</span></div>
+      </div>
+      <div class="data-col">
+        <span class="data-label">Heading</span>
+        <div><span class="data-val">{{ flight.heading }}</span><span class="data-unit">°</span></div>
+      </div>
+    {% endif %}
+  </div>
+</div>
