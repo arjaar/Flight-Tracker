@@ -7,7 +7,7 @@ services:
     environment:
       FREEFLIGHT_PROVIDERS: "adsb.lol,airplanes.live,adsb.fi"
       FREEFLIGHT_OPENSKY: "true"
-      FREEFLIGHT_CACHE_TTL: "1"  # live card polls 1s; 5 made updates lag
+      FREEFLIGHT_CACHE_TTL: "2"  # live card polls 2s; 5 made updates lag
       FREEFLIGHT_PHOTOS: "true"
     restart: unless-stopped
     networks: [flight-net]

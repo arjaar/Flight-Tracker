@@ -66,12 +66,32 @@ def test_route_track_check():
     # PAT→DEL: near DEL heading WNW toward it — accepted
     assert _route_fits_track(28.70, 77.40, 284, 28.56, 77.10)
     assert _route_fits_track(None, None, None, 17.23, 78.43)
+    # AKJ1382: near Delhi heading S (toward BLR!), but adsbdb said BOM→BLR — off corridor, reject
+    assert not _route_fits_track(28.36, 76.85, 178, 13.20, 77.71, 19.09, 72.87)
+    # genuine BOM→BLR mid-route accepted
+    assert _route_fits_track(16.0, 75.5, 160, 13.20, 77.71, 19.09, 72.87)
+
+
+def test_derive_route_latest_flight():
+    from types import SimpleNamespace as R
+    from app.main import _derive_route
+    pts = [(28.566, 77.314, 4225), (28.569, 77.146, 1125), (28.570, 77.098, 0), (28.570, 77.098, 0),
+           (28.570, 77.090, 800), (28.500, 76.900, 6000), (28.286, 76.847, 12000)]  # lands DEL, departs DEL
+    r = _derive_route([R(latitude=a, longitude=b, altitude_ft=c) for a, b, c in pts])
+    assert r["origin"] == "DEL" and r["destination"] is None  # not HDO from the earlier approach
 
 
 def test_nearest_airport():
     from app.main import _nearest_airport
     ap = _nearest_airport(28.5562, 77.1000)  # DEL
     assert ap is not None and ap["iata"] == "DEL"
+
+
+def test_stale_filter():
+    from app.main import _snapshot_from_rows
+    rows = [{"hex": "a", "latitude": 28.5, "longitude": 77.1, "seen_pos_s": 3},
+            {"hex": "b", "latitude": 28.5, "longitude": 77.1, "seen_pos_s": 40}]
+    assert [a["hex"] for a in _snapshot_from_rows(rows, 28.5, 77.1, 50)["aircraft"]] == ["a"]
 
 
 def test_radius_clamp():
@@ -88,5 +108,7 @@ if __name__ == "__main__":
     test_vertical_rate_kept()
     test_route_track_check()
     test_nearest_airport()
+    test_derive_route_latest_flight()
     test_radius_clamp()
+    test_stale_filter()
     print("ok")

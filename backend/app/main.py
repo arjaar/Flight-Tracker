@@ -64,6 +64,13 @@ _LOCAL_CACHE: dict[int, dict] = {}          # location_id -> snapshot
 _NEARBY_CACHE: dict[str, tuple[float, dict]] = {}  # key -> (monotonic_ts, snapshot)
 _WORLD_CACHE: Optional[tuple[float, dict]] = None
 _WORLD_TTL = float(os.getenv("WORLD_CACHE_TTL", "45"))
+# ponytail: age cutoffs on FreeFlight seen_pos_s; drops ghost tracks (world had ~500/3000 >10s old). Tune if sparse areas look empty.
+_LOCAL_MAX_POS_AGE_S = 15.0
+_WORLD_MAX_POS_AGE_S = 60.0
+
+def _fresh(a: dict, max_age: float) -> bool:
+    age = a.get("seen_pos_s")
+    return age is None or age <= max_age
 _NEARBY_TTL = float(os.getenv("NEARBY_CACHE_TTL", str(max(LOCAL_POLL_SECONDS, 15) + 5)))
 _EINK_EVERY = float(os.getenv("EINK_RENDER_SECONDS", str(max(LOCAL_POLL_SECONDS * 4, 120))))
 _last_eink_at = 0.0
@@ -323,7 +330,7 @@ def _snapshot_from_rows(rows, lat: float, lon: float, radius_nm: float, name: st
     ac = []
     for row in rows:
         a = normalize_aircraft(row)
-        if a["latitude"] is None or a["longitude"] is None:
+        if a["latitude"] is None or a["longitude"] is None or not _fresh(a, _LOCAL_MAX_POS_AGE_S):
             continue
         a["distance_nm"] = round(haversine_nm(lat, lon, a["latitude"], a["longitude"]), 1)
         a["direction"] = compass_dir(lat, lon, a["latitude"], a["longitude"])
@@ -871,9 +878,9 @@ async def world(limit: int = Query(3000, ge=1, le=20000)):
             return {**hit[1], "aircraft": ac, "returned": len(ac), "source": "stale cache"}
         raise HTTPException(503, "FreeFlight world data unavailable")
     rows = rows_from_payload(payload)
-    normalized = [normalize_aircraft(x) for x in rows]
+    normalized = [a for a in (normalize_aircraft(x) for x in rows) if _fresh(a, _WORLD_MAX_POS_AGE_S)]
     snap = {
-        "count": len(rows),
+        "count": len(normalized),
         "aircraft": normalized,
         "source": "FreeFlight world snapshot",
         "updated_at": now_utc().isoformat(),
@@ -1230,6 +1237,8 @@ def _parse_hexdb_route(data) -> dict:
                 "route": f"{oc}–{dc}",
                 "dest_lat": d.get("latitude", d.get("lat")),
                 "dest_lon": d.get("longitude", d.get("lon")),
+                "origin_lat": o.get("latitude", o.get("lat")),
+                "origin_lon": o.get("longitude", o.get("lon")),
             }
     # v1 fallback: {"route": "VOHS-VEVZ"}
     route_codes = data.get("route")
@@ -1297,11 +1306,16 @@ def search_airports(q: str = Query(..., min_length=1, max_length=40), limit: int
     hits = (starts + contains)[:limit]
     return {"airports": hits, "count": len(hits)}
 
-def _route_fits_track(lat, lon, track, dest_lat, dest_lon) -> bool:
-    """Callsign route DBs go stale (IGO5121 said DEL→HYD while plane flew PAT→DEL).
-    Heading must point at destination within ±90°, unless already near it."""
+def _route_fits_track(lat, lon, track, dest_lat, dest_lon, orig_lat=None, orig_lon=None) -> bool:
+    """Callsign route DBs go stale (IGO5121 said DEL→HYD while plane flew PAT→DEL; AKJ1382 said BOM→BLR near Delhi).
+    Plane must sit near the origin→dest corridor, and heading must point at destination within ±90°, unless already near it."""
     if None in (lat, lon, track, dest_lat, dest_lon):
         return True  # can't judge, keep
+    if None not in (orig_lat, orig_lon):
+        leg = haversine_nm(orig_lat, orig_lon, dest_lat, dest_lon)
+        flown = haversine_nm(orig_lat, orig_lon, lat, lon) + haversine_nm(lat, lon, dest_lat, dest_lon)
+        if flown > leg * 1.3 + 100:  # ponytail: ellipse test, tolerates weather detours; no airway data
+            return False
     if haversine_nm(lat, lon, dest_lat, dest_lon) < 30:
         return True
     diff = (bearing_deg(lat, lon, dest_lat, dest_lon) - track + 180) % 360 - 180
@@ -1327,23 +1341,34 @@ def _track_route(hex_id: str) -> Optional[dict]:
         rows = db.scalars(select(Observation).where(
             Observation.hex == hex_id.lower(), Observation.observed_at >= since
         ).order_by(Observation.observed_at)).all()
+    return _derive_route(rows)
+
+def _derive_route(rows) -> Optional[dict]:
     if len(rows) < 2:
         return None
-    def _end(r):
-        # Only the flight's first/last recorded point counts, and only if low (approach passes ≠ takeoff)
-        if r.latitude is None or r.altitude_ft is None or r.altitude_ft >= 10000:
+    # 12h window can hold an earlier flight (AKJ1382 landed DEL, then departed): keep only the latest takeoff onward
+    for i in range(len(rows) - 1, 0, -1):
+        a, b = rows[i - 1].altitude_ft, rows[i].altitude_ft
+        if a is not None and b is not None and a <= 100 < b:
+            rows = rows[i - 1:]
+            break
+    def _end(r, nb):
+        # Only first/last recorded point counts: low (<3000 ft) and neighbour not lower (climbing out / descending in)
+        if r.latitude is None or r.altitude_ft is None or r.altitude_ft >= 3000 or nb.altitude_ft is None:
+            return None
+        if nb.altitude_ft < r.altitude_ft:
             return None
         return _nearest_airport(r.latitude, r.longitude)
-    origin, dest = _end(rows[0]), _end(rows[-1])
+    origin, dest = _end(rows[0], rows[1]), _end(rows[-1], rows[-2])
     if origin and dest and origin["iata"] == dest["iata"]:
         origin = None  # ponytail: circuit/touch-and-go, not a route
     if not origin and not dest:
         return None
     return {
         "origin": origin["iata"] if origin else None,
-        "destination": dest["iata"],
+        "destination": dest["iata"] if dest else None,
         "origin_name": origin["name"] if origin else None,
-        "destination_name": dest["name"],
+        "destination_name": dest["name"] if dest else None,
         "route": None, "source": "track",
     }
 
@@ -1371,7 +1396,8 @@ async def aircraft_route(
                 _ROUTE_CACHE.clear()
             _ROUTE_CACHE[cs] = (now_ts, raw)
 
-    if raw["route"] and _route_fits_track(lat, lon, track, raw.get("dest_lat"), raw.get("dest_lon")):
+    if raw["route"] and _route_fits_track(lat, lon, track, raw.get("dest_lat"), raw.get("dest_lon"),
+                                          raw.get("origin_lat"), raw.get("origin_lon")):
         return raw
     # Callsign DB missing or contradicted by live heading → fall back to our own track
     derived = _track_route(hex) if hex else None

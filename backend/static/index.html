@@ -848,13 +848,13 @@ function haversineNm(lat1, lon1, lat2, lon2){
 }
 
 // Live hex poll while card open — radar snapshot alone was 30s + cache-stale
-// ponytail: 1s HTTP poll (self-scheduling, no overlap). SSE/WebSocket if upstream ever beats ~1s.
+// ponytail: 2s HTTP poll (self-scheduling, no overlap). SSE/WebSocket if upstream ever beats ~2s.
 let selectedTimer = null, selMarker = null;
 function startSelectedLive(){
   stopSelectedLive();
   const tick = async () => {
     await pollSelectedLive();
-    if(selected) selectedTimer = setTimeout(tick, 1000);
+    if(selected) selectedTimer = setTimeout(tick, 2000);
   };
   selectedTimer = setTimeout(tick, 0);
 }
