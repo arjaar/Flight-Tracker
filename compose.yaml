@@ -32,6 +32,7 @@ services:
 
   backend:
     build: ./backend
+    pull_policy: build  # code is baked into the image: rebuild on every `up`, so git pull + `docker compose up -d` is never stale
     container_name: flight-backend
     environment:
       DATABASE_URL: postgresql+psycopg2://flight_user:${POSTGRES_PASSWORD:-flight_radar_dev}@postgres:5432/flight_radar
