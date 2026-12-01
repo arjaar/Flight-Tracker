@@ -257,9 +257,13 @@ button:hover,.btn:hover{border-color:var(--accent);background:#1a3348}
   <div class="brand">✈ <span>HOME</span> FLIGHT RADAR</div>
   <nav style="align-items:center">
     <div class="hdr-search">
-      <input id="top-search" placeholder="Search A320, IGO903, VT-…" autocomplete="off"
-             style="text-transform:uppercase"
-             onkeydown="if(event.key==='Enter')searchAircraft(this.value)">
+      <div class="ac-wrap">
+        <input id="top-search" placeholder="Search A320, IGO903, VT-…" autocomplete="off"
+               style="text-transform:uppercase"
+               oninput="aircraftSuggest(this,'top-search-dd')"
+               onkeydown="aircraftSuggestKey(event,this,'top-search-dd')">
+        <div id="top-search-dd" class="ac-dd hidden"></div>
+      </div>
       <button class="nav-btn" onclick="searchAircraft(document.getElementById('top-search').value)">🔍</button>
     </div>
     <button class="nav-btn active" id="btn-world"  onclick="setMode('world')">🌍 Global</button>
@@ -683,10 +687,85 @@ function airportSuggestKey(e, input, ddId, onEnter){
   } else if(e.key === 'Escape'){ dd.classList.add('hidden'); }
 }
 
+let _acPlaneTimer = null;
+let _acPlaneActive = -1;
+let _acPlaneRows = [];
+
+function aircraftSuggest(input, ddId){
+  clearTimeout(_acPlaneTimer);
+  const q = input.value.trim();
+  const dd = document.getElementById(ddId);
+  if(q.length < 2){ dd.classList.add('hidden'); dd.innerHTML=''; return; }
+  _acPlaneTimer = setTimeout(async ()=>{
+    try{
+      const data = await api(`/api/aircraft/suggest?q=${encodeURIComponent(q)}&limit=10`);
+      const rows = (data.aircraft || []).map(x=>({...x, latitude:x.latitude??x.lat, longitude:x.longitude??x.lon}));
+      _acPlaneRows = rows;
+      _acPlaneActive = -1;
+      if(!rows.length){
+        dd.innerHTML = `<div class="ac-msg">Press Enter to search globally for "${q.toUpperCase()}"</div>`;
+        dd.classList.remove('hidden');
+        return;
+      }
+      dd.innerHTML = rows.map((a,i)=>{
+        const label = a.callsign || a.registration || a.hex;
+        const meta = [a.aircraft_type, a.registration, a.airline].filter(Boolean).join(' · ');
+        const alt = a.altitude_ft != null ? `${Math.round(a.altitude_ft).toLocaleString()} ft` : '';
+        return `<button type="button" data-i="${i}">
+          <span class="ac-code">${label}</span><span class="ac-name">${meta}${alt?' · '+alt:''}</span>
+        </button>`;
+      }).join('');
+      dd.classList.remove('hidden');
+      dd.querySelectorAll('button').forEach(btn=>{
+        btn.onmousedown = e => {
+          e.preventDefault();
+          const a = _acPlaneRows[Number(btn.dataset.i)];
+          dd.classList.add('hidden');
+          if(a){
+            input.value = a.callsign || a.registration || a.hex;
+            if(!current.some(x => (x.hex||'').toLowerCase() === (a.hex||'').toLowerCase())){
+              draw([a, ...current]);
+            }
+            selectAircraft(a);
+          }
+        };
+      });
+    }catch(_){
+      dd.classList.add('hidden');
+    }
+  }, 100);
+}
+
+function aircraftSuggestKey(e, input, ddId){
+  const dd = document.getElementById(ddId);
+  const btns = [...dd.querySelectorAll('button')];
+  if(e.key === 'ArrowDown' && btns.length){
+    e.preventDefault();
+    _acPlaneActive = Math.min(_acPlaneActive + 1, btns.length - 1);
+    btns.forEach((b,i)=>b.classList.toggle('active', i===_acPlaneActive));
+  } else if(e.key === 'ArrowUp' && btns.length){
+    e.preventDefault();
+    _acPlaneActive = Math.max(_acPlaneActive - 1, 0);
+    btns.forEach((b,i)=>b.classList.toggle('active', i===_acPlaneActive));
+  } else if(e.key === 'Enter'){
+    if(_acPlaneActive >= 0 && btns[_acPlaneActive]){
+      e.preventDefault();
+      btns[_acPlaneActive].dispatchEvent(new MouseEvent('mousedown'));
+    } else {
+      dd.classList.add('hidden');
+      searchAircraft(input.value);
+    }
+  } else if(e.key === 'Escape'){
+    dd.classList.add('hidden');
+  }
+}
+
 document.addEventListener('click', e=>{
   if(!e.target.closest('.ac-wrap')){
     document.querySelectorAll('.ac-dd').forEach(d=>d.classList.add('hidden'));
   }
+
+  
 });
 
 // ═══════════════════════════════════════════════════════════════════════════

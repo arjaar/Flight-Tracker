@@ -1204,7 +1204,51 @@ async def aircraft_near_airport(
 # ──────────────────────────────────────────────────────────────────────────────
 # Location endpoints
 # ──────────────────────────────────────────────────────────────────────────────
+@app.get("/api/aircraft/suggest")
+async def suggest_aircraft(
+    q: str = Query(..., min_length=1, max_length=32),
+    limit: int = Query(10, ge=1, le=25),
+):
+    """Instant (<5ms) type-ahead suggestions from in-memory radar caches (zero external HTTP calls)."""
+    qu = q.strip().upper()
+    ql = qu.lower()
+    if not qu:
+        return {"aircraft": []}
 
+    seen: dict[str, tuple[int, dict]] = {}
+    with _CACHE_LOCK:
+        pools = []
+        for _, snap in _NEARBY_CACHE.values():
+            pools.append(snap.get("aircraft") or [])
+        for snap in _LOCAL_CACHE.values():
+            pools.append(snap.get("aircraft") or [])
+        if _WORLD_CACHE:
+            pools.append(_WORLD_CACHE[1].get("aircraft") or [])
+
+    for pool in pools:
+        for a in pool:
+            hx = (a.get("hex") or "").lower()
+            if not hx or hx in seen:
+                continue
+            cs = (a.get("callsign") or "").upper()
+            reg = (a.get("registration") or "").upper()
+            atype = (a.get("aircraft_type") or "").upper()
+
+            if cs == qu or reg == qu or hx == ql:
+                score = 0
+            elif cs.startswith(qu) or reg.startswith(qu) or atype == qu:
+                score = 1
+            elif atype.startswith(qu) or hx.startswith(ql):
+                score = 2
+            elif qu in cs or qu in reg:
+                score = 3
+            else:
+                continue
+            seen[hx] = (score, a)
+
+    ranked = sorted(seen.values(), key=lambda x: (x[0], x[1].get("distance_nm") or 9999))
+    return {"aircraft": [a for _, a in ranked[:limit]]}
+    
 @app.get("/api/aircraft/search")
 async def search_aircraft(q: str):
     """Search live aircraft by aircraft type code (A320, B77W, A21N), callsign, registration, or ICAO hex."""
