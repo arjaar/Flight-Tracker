@@ -1276,7 +1276,45 @@ async def search_aircraft(q: str):
             if a["hex"] and a["latitude"] is not None and a["longitude"] is not None:
                 a["airline"] = airline_from_callsign(a.get("callsign"))
                 found.setdefault(a["hex"], a)
-
+    # 3. Oceanic / satellite fallback via FR24 live search when ground ADS-B feeds miss
+    if not found:
+        try:
+            r = await app.state.http.get(
+                "https://www.flightradar24.com/v1/search/web/find",
+                params={"query": qu, "limit": 10},
+                headers={"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/126.0 Safari/537.36"},
+                timeout=3.5,
+            )
+            if r.status_code == 200:
+                for item in (r.json() or {}).get("results") or []:
+                    if item.get("type") != "live":
+                        continue
+                    det = item.get("detail") or {}
+                    lat_f = finite_number(det.get("lat"))
+                    lon_f = finite_number(det.get("lon"))
+                    if lat_f is None or lon_f is None:
+                        continue
+                    hx = (det.get("hex") or item.get("id") or "").strip().lower()
+                    cs_f = (det.get("callsign") or det.get("flight") or qu).strip().upper()
+                    found[hx] = {
+                        "hex": hx,
+                        "callsign": cs_f,
+                        "registration": det.get("reg"),
+                        "aircraft_type": det.get("ac_type"),
+                        "latitude": lat_f,
+                        "longitude": lon_f,
+                        "altitude_ft": None,
+                        "ground_speed_kt": None,
+                        "vertical_rate_fpm": None,
+                        "track": None,
+                        "squawk": None,
+                        "on_ground": False,
+                        "military": False,
+                        "airline": airline_from_callsign(cs_f),
+                        "source": "fr24",
+                    }
+        except (httpx.HTTPError, ValueError, TypeError) as exc:
+            print(f"fr24 search fallback failed for {qu}: {exc}")
     ac_list = list(found.values())[:250]
     return {"aircraft": ac_list, "count": len(ac_list)}
 
