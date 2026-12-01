@@ -759,19 +759,14 @@ async def collector():
                     favorites = set(db.scalars(select(Aircraft.hex).where(Aircraft.favorite.is_(True))).all())
 
                 # Parallel FreeFlight fetches (save_rows stays serial — DB)
+                # Parallel merged fetches (FreeFlight + airplanes.live fallback)
                 loc_tasks = [
-                    fetch_json(client, "/v1/flights/nearby", {
-                        "lat": loc.latitude, "lon": loc.longitude,
-                        "radius_nm": _effective_radius_nm(loc.radius_nm),
-                    })
+                    _fetch_nearby_merged(loc.latitude, loc.longitude, _effective_radius_nm(loc.radius_nm))
                     for loc in locations
                 ]
                 ap_ready = [ap for ap in airports if ap.latitude is not None and ap.longitude is not None]
                 ap_tasks = [
-                    fetch_json(client, "/v1/flights/nearby", {
-                        "lat": ap.latitude, "lon": ap.longitude,
-                        "radius_nm": _effective_radius_nm(ap.radius_nm),
-                    })
+                    _fetch_nearby_merged(ap.latitude, ap.longitude, _effective_radius_nm(ap.radius_nm))
                     for ap in ap_ready
                 ]
                 fetched = await asyncio.gather(*(loc_tasks + ap_tasks), return_exceptions=True)
@@ -1276,13 +1271,14 @@ async def search_aircraft(q: str):
             if a["hex"] and a["latitude"] is not None and a["longitude"] is not None:
                 a["airline"] = airline_from_callsign(a.get("callsign"))
                 found.setdefault(a["hex"], a)
-    # 3. Oceanic / satellite fallback via FR24 live search when ground ADS-B feeds miss
+   # 3. Oceanic / satellite fallback via FR24 live search + clickhandler for live telemetry
     if not found:
+        fr24_headers = {"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/126.0 Safari/537.36"}
         try:
             r = await app.state.http.get(
                 "https://www.flightradar24.com/v1/search/web/find",
-                params={"query": qu, "limit": 10},
-                headers={"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/126.0 Safari/537.36"},
+                params={"query": qu, "limit": 5},
+                headers=fr24_headers,
                 timeout=3.5,
             )
             if r.status_code == 200:
@@ -1294,8 +1290,36 @@ async def search_aircraft(q: str):
                     lon_f = finite_number(det.get("lon"))
                     if lat_f is None or lon_f is None:
                         continue
-                    hx = (det.get("hex") or item.get("id") or "").strip().lower()
+                    fr24_id = str(item.get("id") or "").strip()
+                    hx = (det.get("hex") or fr24_id).strip().lower()
                     cs_f = (det.get("callsign") or det.get("flight") or qu).strip().upper()
+                    alt_f = spd_f = trk_f = sqk_f = None
+
+                    # Fetch live altitude, speed, heading & real 6-char ICAO hex from FR24 clickhandler
+                    if fr24_id:
+                        try:
+                            ch = await app.state.http.get(
+                                "https://data-live.flightradar24.com/clickhandler/",
+                                params={"flight": fr24_id},
+                                headers=fr24_headers,
+                                timeout=3.0,
+                            )
+                            if ch.status_code == 200:
+                                cdata = ch.json() or {}
+                                real_hex = (cdata.get("aircraft") or {}).get("hex")
+                                if real_hex:
+                                    hx = str(real_hex).strip().lower()
+                                trail = cdata.get("trail") or []
+                                if trail:
+                                    pt = trail[0]
+                                    lat_f = finite_number(pt.get("lat")) or lat_f
+                                    lon_f = finite_number(pt.get("lng")) or lon_f
+                                    alt_f = finite_number(pt.get("alt"))
+                                    spd_f = finite_number(pt.get("spd"))
+                                    trk_f = finite_number(pt.get("hd"))
+                        except (httpx.HTTPError, ValueError, TypeError):
+                            pass
+
                     found[hx] = {
                         "hex": hx,
                         "callsign": cs_f,
@@ -1303,18 +1327,19 @@ async def search_aircraft(q: str):
                         "aircraft_type": det.get("ac_type"),
                         "latitude": lat_f,
                         "longitude": lon_f,
-                        "altitude_ft": None,
-                        "ground_speed_kt": None,
+                        "altitude_ft": alt_f,
+                        "ground_speed_kt": spd_f,
                         "vertical_rate_fpm": None,
-                        "track": None,
-                        "squawk": None,
-                        "on_ground": False,
+                        "track": trk_f,
+                        "squawk": sqk_f,
+                        "on_ground": (alt_f is not None and alt_f <= 100),
                         "military": False,
                         "airline": airline_from_callsign(cs_f),
                         "source": "fr24",
                     }
         except (httpx.HTTPError, ValueError, TypeError) as exc:
             print(f"fr24 search fallback failed for {qu}: {exc}")
+
     ac_list = list(found.values())[:250]
     return {"aircraft": ac_list, "count": len(ac_list)}
 
@@ -1681,11 +1706,10 @@ def _angle_diff(a: float, b: float) -> float:
 
 
 def _score_leg(lat, lon, track, dest_lat, dest_lon, orig_lat=None, orig_lon=None) -> Optional[float]:
-    """Return geometric fit score (lower is better) or None if leg contradicts live position."""
-    if None in (lat, lon, track, dest_lat, dest_lon):
+    if None in (lat, lon, dest_lat, dest_lon):
         return 1.0
     d_dest = haversine_nm(lat, lon, dest_lat, dest_lon)
-    hdg_err = _angle_diff(bearing_deg(lat, lon, dest_lat, dest_lon), track)
+    hdg_err = _angle_diff(bearing_deg(lat, lon, dest_lat, dest_lon), track) if track is not None else 0.0
 
     if None not in (orig_lat, orig_lon):
         leg = haversine_nm(orig_lat, orig_lon, dest_lat, dest_lon)
@@ -1693,8 +1717,7 @@ def _score_leg(lat, lon, track, dest_lat, dest_lon, orig_lat=None, orig_lon=None
         flown = d_orig + d_dest
         if flown > leg * 1.25 + 35:
             return None
-        # Reject when aircraft is behind origin flying TOWARD origin (e.g. COK->BLR tested against BLR->LKO)
-        if leg > 20 and d_orig > 12 and d_dest > leg:
+        if track is not None and leg > 20 and d_orig > 12 and d_dest > leg:
             brg_to_orig = bearing_deg(lat, lon, orig_lat, orig_lon)
             orig_to_dest = bearing_deg(orig_lat, orig_lon, dest_lat, dest_lon)
             if _angle_diff(brg_to_orig, track) < 60 and _angle_diff(brg_to_orig, orig_to_dest) < 60:
@@ -1703,10 +1726,9 @@ def _score_leg(lat, lon, track, dest_lat, dest_lon, orig_lat=None, orig_lon=None
     else:
         detour = 1.0
 
-    if d_dest >= 25 and hdg_err > 85:
+    if track is not None and d_dest >= 25 and hdg_err > 85:
         return None
-    hdg_weight = 0.001 if d_dest < 25 else 0.006
-    return detour + hdg_err * hdg_weight
+    return detour + hdg_err * (0.001 if d_dest < 25 else 0.006)
 
 
 def _angle_diff(a: float, b: float) -> float:
@@ -1906,7 +1928,7 @@ async def aircraft_route(
             _ROUTE_CACHE[cs] = (now_ts, bundle)
 
     legs = bundle.get("legs") or []
-    if None in (lat, lon, track):
+    if lat is None or lon is None:
         if legs:
             return {"callsign": cs, **legs[0]}
     else:
