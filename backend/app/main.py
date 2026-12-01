@@ -80,7 +80,7 @@ _AIRLINE_ICAO = {
     "AAL": "American", "UAL": "United", "DAL": "Delta", "BAW": "British Airways",
     "DLH": "Lufthansa", "AFR": "Air France", "KLM": "KLM", "UAE": "Emirates",
     "QTR": "Qatar", "ETD": "Etihad", "SIA": "Singapore", "CPA": "Cathay",
-    "AIC": "Air India", "IGO": "IndiGo", "RYR": "Ryanair", "EZY": "easyJet",
+    "AIC": "Air India", "IG0": "IndiGo", "RYR": "Ryanair", "EZY": "easyJet",
     "FDX": "FedEx", "UPS": "UPS", "SWA": "Southwest", "JBU": "JetBlue",
     "THY": "Turkish", "QFA": "Qantas", "ACA": "Air Canada", "ANA": "All Nippon",
 }
