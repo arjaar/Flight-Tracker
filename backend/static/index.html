@@ -527,11 +527,23 @@ function prefetchPhotos(rows){
   });
 }
 
-// force (card click): re-ask backend unless we already hold a full DB route; misses/track-derived stay retryable
+// force (card click): re-ask backend unless we already hold a fresh, verified route for this hex & sector
+const _ROUTE_UI_TTL_MS = 10 * 60 * 1000;
+function _cachedRouteFor(a){
+  const cs = (a && a.callsign || '').trim().toUpperCase();
+  if(!cs) return undefined;
+  const hit = routeCache.get(cs);
+  if(!hit) return undefined;
+  if(hit._hex && a.hex && hit._hex !== a.hex) return undefined;
+  if(hit._ts && (Date.now() - hit._ts) > _ROUTE_UI_TTL_MS) return undefined;
+  if(hit._lat != null && a.latitude != null && haversineNm(hit._lat, hit._lon, a.latitude, a.longitude) > 60) return undefined;
+  return hit;
+}
+
 async function getAircraftRoute(a, force){
   const cs = (a.callsign || '').trim().toUpperCase();
   if(!cs || cs.length < 3) return null;
-  const hit = routeCache.get(cs);
+  const hit = _cachedRouteFor(a);
   if(hit && ((hit.route && !hit.unverified) || !force)) return hit;
   try{
     const q = new URLSearchParams({callsign: cs});
@@ -539,11 +551,13 @@ async function getAircraftRoute(a, force){
     if(a.longitude!=null) q.set('lon', a.longitude);
     if(a.track!=null) q.set('track', a.track);
     if(a.hex) q.set('hex', a.hex);
+    if(a.registration) q.set('reg', a.registration);
     const data = await api(`/api/aircraft/route?${q}`);
-    routeCache.set(cs, data);
-    return data;
+    const stamped = {...data, _ts: Date.now(), _hex: a.hex || null, _lat: a.latitude ?? null, _lon: a.longitude ?? null};
+    routeCache.set(cs, stamped);
+    return stamped;
   }catch(_){
-    const empty = {callsign: cs, route: null};
+    const empty = {callsign: cs, route: null, _ts: Date.now(), _hex: a.hex || null};
     routeCache.set(cs, empty);
     return empty;
   }
@@ -798,9 +812,9 @@ function draw(rows){
     m.on('click',()=>selectAircraft(a));
     const tipHtml = (r) => hoverTipHtml(a, r);
     const cs = (a.callsign||'').trim().toUpperCase();
-    m.bindTooltip(tipHtml(routeCache.get(cs)),{direction:'top',offset:[0,-10],className:'fr-tip',opacity:1});
+    m.bindTooltip(tipHtml(_cachedRouteFor(a)),{direction:'top',offset:[0,-10],className:'fr-tip',opacity:1});
     m.on('tooltipopen', () => {
-      if(routeCache.has(cs) || !cs) return;
+      if(_cachedRouteFor(a) || !cs) return;
       getAircraftRoute(a).then(r => {
         if(m.isTooltipOpen()) m.setTooltipContent(tipHtml(r));
       });
@@ -882,8 +896,16 @@ async function pollSelectedLive(){
     if(radarCenter && selected.latitude!=null)
       selected.distance_nm = Math.round(haversineNm(radarCenter.lat, radarCenter.lon, selected.latitude, selected.longitude)*10)/10;
     patchSelectedStats(selected);
+    // Re-evaluate route if aircraft turned around or crossed >60 NM into next sector
+    if(!_cachedRouteFor(selected) && selected.callsign){
+      getAircraftRoute(selected, true).then(r => {
+        if(!selected || selected.hex !== hx) return;
+        const elR = document.getElementById('detail-route');
+        if(elR) elR.outerHTML = `<div id="detail-route">${routeStripHtml(r)}</div>`;
+      });
+    }
     // Keep hover tip in step with the card (was frozen at last radar poll)
-    if(selMarker) selMarker.setTooltipContent(hoverTipHtml(selected, routeCache.get((selected.callsign||'').trim().toUpperCase())));
+    if(selMarker) selMarker.setTooltipContent(hoverTipHtml(selected, _cachedRouteFor(selected)));
     // Move only the selected marker (CSS glides it) — no full redraw, hover tips stay open
     const el = selMarker && selMarker.getElement();
     if(el && selected.latitude!=null){
@@ -975,7 +997,7 @@ function selectAircraft(a){
   const cs = (a.callsign||'').trim().toUpperCase();
   const card = document.getElementById('flight-card');
   card.classList.remove('hidden');
-  card.innerHTML = flightCardHtml(a, routeCache.get(cs), photoCache.get(a.hex));
+  card.innerHTML = flightCardHtml(a, _cachedRouteFor(a), photoCache.get(a.hex));
   document.getElementById('detail').innerHTML = '<span class="muted">Card open on map ←</span>';
 
   // Red selected icon
@@ -1291,7 +1313,7 @@ async function loadAirports(){
         <strong>${ap.code} ${ap.name?'· '+ap.name:''} ${ap.enabled?'<span class="pill pill-green">ON</span>':'<span class="pill pill-red">OFF</span>'}</strong>
         <span class="muted">${ap.latitude!=null?ap.latitude.toFixed(3)+', '+ap.longitude.toFixed(3):'coords not resolved'} · ${ap.radius_nm} NM</span>
         <div class="row" style="margin-top:5px">
-          <button class="btn-sm" onclick="viewAirport('${ap.code}',${ap.radius_nm})">View</button>
+          <button class="btn-sm" onclick="viewAirport('${ap.code}',${ap.radius_nm},${ap.latitude??'null'},${ap.longitude??'null'})">View</button>
           <button class="btn-sm" onclick="toggleAirport(${ap.id},${!ap.enabled})">${ap.enabled?'Disable':'Enable'}</button>
           <input type="number" value="${ap.radius_nm}" min="1" max="500" style="width:65px;padding:3px 5px;margin:0"
                  onchange="updateAirportRadius(${ap.id},this.value)">
@@ -1338,12 +1360,17 @@ async function deleteAirport(id){
   await loadAirports();
 }
 
-function viewAirport(code,nm){
+function viewAirport(code,nm,lat,lon){
   document.getElementById('airport-code-input').value=code;
   document.getElementById('airport-radius').value=nm;
   document.getElementById('airport-radius-val').textContent=nm+' NM';
+  if(lat!=null && lon!=null){
+    drawCircle(lat, lon, nm, '#e8c956');
+    drawAirportMarker(lat, lon, code);
+    map.setView([lat, lon], zoomForRadiusNm(nm));
+  }
   setMode('airport');
-  fetchAirportRadar();
+  fetchAirportRadar(lat!=null && lon!=null);
 }
 
 // ═══════════════════════════════════════════════════════════════════════════

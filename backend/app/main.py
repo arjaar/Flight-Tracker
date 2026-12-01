@@ -65,12 +65,16 @@ _NEARBY_CACHE: dict[str, tuple[float, dict]] = {}  # key -> (monotonic_ts, snaps
 _WORLD_CACHE: Optional[tuple[float, dict]] = None
 _WORLD_TTL = float(os.getenv("WORLD_CACHE_TTL", "45"))
 # ponytail: age cutoffs on FreeFlight seen_pos_s; drops ghost tracks (world had ~500/3000 >10s old). Tune if sparse areas look empty.
-_LOCAL_MAX_POS_AGE_S = 15.0
-_WORLD_MAX_POS_AGE_S = 60.0
+_LOCAL_MAX_POS_AGE_S = float(os.getenv("LOCAL_MAX_POS_AGE_S", "60"))
+_WORLD_MAX_POS_AGE_S = float(os.getenv("WORLD_MAX_POS_AGE_S", "90"))
 
 def _fresh(a: dict, max_age: float) -> bool:
     age = a.get("seen_pos_s")
-    return age is None or age <= max_age
+    if age is None:
+        return True
+    # Ground / taxiing aircraft ping less frequently than airborne traffic
+    limit = max(max_age, 90.0) if a.get("on_ground") else max_age
+    return age <= limit
 _NEARBY_TTL = float(os.getenv("NEARBY_CACHE_TTL", str(max(LOCAL_POLL_SECONDS, 15) + 5)))
 _EINK_EVERY = float(os.getenv("EINK_RENDER_SECONDS", str(max(LOCAL_POLL_SECONDS * 4, 120))))
 _last_eink_at = 0.0
@@ -950,18 +954,17 @@ async def nearby(
     radius_nm: float = Query(50, ge=1, le=500),
 ):
     r = _effective_radius_nm(radius_nm)
-    cached = _get_nearby_cache(lat, lon, r)
+    cached, is_stale = _get_nearby_cache_flex(lat, lon, r, max_stale_s=120.0)
     if cached:
+        if is_stale:
+            asyncio.create_task(_warm_nearby_cache(lat, lon, r, ""))
         return cached
-    payload = await fetch_json(app.state.http, "/v1/flights/nearby",
-                               {"lat": lat, "lon": lon, "radius_nm": r})
-    if payload is None:
-        raise HTTPException(503, "FreeFlight nearby data unavailable")
-    snap = _snapshot_from_rows(rows_from_payload(payload), lat, lon, r)
+    rows = await _fetch_nearby_merged(lat, lon, r)
+    snap = _snapshot_from_rows(rows, lat, lon, r)
     snap["source"] = "live"
     snap["radius_nm"] = r
     snap["requested_radius_nm"] = radius_nm
-    if snap["count"] > 0:  # never cache empty — 500 NM poison
+    if snap["count"] > 0:
         _put_nearby_cache(lat, lon, r, snap)
     return snap
 
@@ -993,22 +996,8 @@ async def nearby_me(
     lon:       float = Query(ge=-180, le=180),
     radius_nm: float = Query(50, ge=1, le=500),
 ):
-    """Aircraft within radius_nm — memory cache first, then live FreeFlight."""
-    r = _effective_radius_nm(radius_nm)
-    cached = _get_nearby_cache(lat, lon, r)
-    if cached:
-        return cached
-    payload = await fetch_json(app.state.http, "/v1/flights/nearby",
-                               {"lat": lat, "lon": lon, "radius_nm": r})
-    if payload is None:
-        raise HTTPException(503, "FreeFlight nearby data unavailable")
-    snap = _snapshot_from_rows(rows_from_payload(payload), lat, lon, r)
-    snap["source"] = "live"
-    snap["radius_nm"] = r
-    snap["requested_radius_nm"] = radius_nm
-    if snap["count"] > 0:
-        _put_nearby_cache(lat, lon, r, snap)
-    return snap
+    """Aircraft within radius_nm — stale-while-revalidate cache + merged feeds."""
+    return await nearby(lat=lat, lon=lon, radius_nm=radius_nm)
 
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -1117,12 +1106,76 @@ def _get_nearby_cache_flex(lat: float, lon: float, r: float) -> Optional[dict]:
     return {**base, "count": len(ac), "aircraft": ac, "radius_nm": r, "source": "cache"}
 
 
+async def _fetch_nearby_merged(lat: float, lon: float, r: float) -> list[dict]:
+    """Query FreeFlight and airplanes.live concurrently, merging by ICAO hex."""
+    async def _ff():
+        return rows_from_payload(
+            await fetch_json(app.state.http, "/v1/flights/nearby", {"lat": lat, "lon": lon, "radius_nm": r})
+        )
+
+    async def _al():
+        try:
+            resp = await app.state.http.get(
+                f"https://api.airplanes.live/v2/point/{lat:.4f}/{lon:.4f}/{int(min(r, 250))}",
+                timeout=3.5,
+            )
+            if resp.status_code == 200:
+                return rows_from_payload(resp.json())
+        except (httpx.HTTPError, ValueError):
+            pass
+        return []
+
+    ff_rows, al_rows = await asyncio.gather(_ff(), _al())
+    by_hex: dict[str, dict] = {}
+    for raw in al_rows + ff_rows:
+        hx = str(raw.get("hex") or raw.get("icao24") or "").strip().lower()
+        if not hx:
+            continue
+        prev = by_hex.get(hx)
+        if not prev:
+            by_hex[hx] = raw
+        else:
+            prev_age = prev.get("seen_pos_s", prev.get("seen_pos")) or 999
+            curr_age = raw.get("seen_pos_s", raw.get("seen_pos")) or 999
+            newer, older = (raw, prev) if curr_age <= prev_age else (prev, raw)
+            merged = dict(older)
+            merged.update({k: v for k, v in newer.items() if v is not None})
+            by_hex[hx] = merged
+    return list(by_hex.values())
+
+
+async def _warm_nearby_cache(lat: float, lon: float, r: float, name: str):
+    rows = await _fetch_nearby_merged(lat, lon, r)
+    if rows:
+        snap = _snapshot_from_rows(rows, lat, lon, r, name)
+        if snap["count"] > 0:
+            _put_nearby_cache(lat, lon, r, snap)
+
+
+def _get_nearby_cache_flex(lat: float, lon: float, r: float, max_stale_s: Optional[float] = None) -> tuple[Optional[dict], bool]:
+    ttl = max_stale_s if max_stale_s is not None else _NEARBY_TTL
+    prefix = f"{lat:.3f}:{lon:.3f}:"
+    now_m = time.monotonic()
+    with _CACHE_LOCK:
+        candidates = [
+            (ts, snap) for k, (ts, snap) in _NEARBY_CACHE.items()
+            if k.startswith(prefix) and (now_m - ts) <= ttl and (snap.get("radius_nm") or 0) >= r
+        ]
+    if not candidates:
+        return None, False
+    candidates.sort(key=lambda x: x[0], reverse=True)
+    ts, base = candidates[0]
+    ac = [a for a in (base.get("aircraft") or []) if (a.get("distance_nm") or 999) <= r]
+    is_stale = (now_m - ts) > _NEARBY_TTL
+    return {**base, "count": len(ac), "aircraft": ac, "radius_nm": r, "source": "cache"}, is_stale
+
+
 @app.get("/api/radar/airport/{code}")
 async def aircraft_near_airport(
     code:      str,
     radius_nm: float = Query(50, ge=1, le=500),
 ):
-    """Live aircraft near an airport code — instant cache/world-cache response with background refresh."""
+    """Live aircraft near an airport code — instant stale-while-revalidate + merged FreeFlight/airplanes.live."""
     code = code.strip().upper()
     lat = lon = name = None
     with Session() as db:
@@ -1135,41 +1188,13 @@ async def aircraft_near_airport(
         raise HTTPException(404, f"Could not resolve coordinates for airport {code}. "
                                  "Save it with explicit lat/lon via POST /api/airports.")
     r = _effective_radius_nm(radius_nm)
-
-    # 1. Exact or larger-radius nearby cache hit (0ms)
-    cached = _get_nearby_cache_flex(lat, lon, r)
+    cached, is_stale = _get_nearby_cache_flex(lat, lon, r, max_stale_s=120.0)
     if cached:
-        return {"airport": code, "name": name, **cached, "source": cached.get("source", "cache")}
-
-    # 2. If _WORLD_CACHE is warm, filter it immediately (~2ms) and warm the dedicated nearby cache in background
-    with _CACHE_LOCK:
-        w_hit = _WORLD_CACHE
-    if w_hit and (time.monotonic() - w_hit[0]) <= max(_WORLD_TTL * 2, 120):
-        ac = []
-        for a in w_hit[1].get("aircraft") or []:
-            if a.get("latitude") is None or a.get("longitude") is None:
-                continue
-            d = haversine_nm(lat, lon, a["latitude"], a["longitude"])
-            if d <= r:
-                item = dict(a)
-                item["distance_nm"] = round(d, 1)
-                item["direction"] = compass_dir(lat, lon, a["latitude"], a["longitude"])
-                item["airline"] = item.get("airline") or airline_from_callsign(item.get("callsign"))
-                ac.append(item)
-        if ac:
-            ac.sort(key=lambda x: x["distance_nm"] or 999)
+        if is_stale:
             asyncio.create_task(_warm_nearby_cache(lat, lon, r, name or code))
-            return {
-                "airport": code, "name": name, "count": len(ac), "aircraft": ac,
-                "center": {"lat": lat, "lon": lon}, "radius_nm": r,
-                "requested_radius_nm": radius_nm, "updated_at": now_utc().isoformat(),
-                "source": "world_cache",
-            }
-
-    # 3. Cold fallback: live FreeFlight fetch
-    nearby_payload = await fetch_json(app.state.http, "/v1/flights/nearby",
-                                      {"lat": lat, "lon": lon, "radius_nm": r})
-    snap = _snapshot_from_rows(rows_from_payload(nearby_payload or {}), lat, lon, r, name or code)
+        return {"airport": code, "name": name, **cached}
+    rows = await _fetch_nearby_merged(lat, lon, r)
+    snap = _snapshot_from_rows(rows, lat, lon, r, name or code)
     snap["source"] = "live"
     snap["radius_nm"] = r
     snap["requested_radius_nm"] = radius_nm
@@ -1181,6 +1206,80 @@ async def aircraft_near_airport(
 # ──────────────────────────────────────────────────────────────────────────────
 # Location endpoints
 # ──────────────────────────────────────────────────────────────────────────────
+
+@app.get("/api/aircraft/search")
+async def search_aircraft(q: str):
+    """Search live aircraft by aircraft type code (A320, B77W, A21N), callsign, registration, or ICAO hex."""
+    q = q.strip()
+    if not q:
+        return {"aircraft": []}
+    if len(q) > 32 or any(ch in q for ch in ("/", "\\", "?", "#")):
+        raise HTTPException(422, "Search must be an aircraft type code, callsign, registration, or ICAO hex")
+
+    qu = q.upper()
+    ql = q.lower()
+
+    # 1. Search all in-memory snapshots immediately (0ms)
+    found: dict[str, dict] = {}
+    with _CACHE_LOCK:
+        pools = []
+        if _WORLD_CACHE:
+            pools.append(_WORLD_CACHE[1].get("aircraft") or [])
+        for snap in _LOCAL_CACHE.values():
+            pools.append(snap.get("aircraft") or [])
+        for _, snap in _NEARBY_CACHE.values():
+            pools.append(snap.get("aircraft") or [])
+
+    for pool in pools:
+        for a in pool:
+            hx = (a.get("hex") or "").lower()
+            if not hx or hx in found:
+                continue
+            atype = (a.get("aircraft_type") or "").upper()
+            cs = (a.get("callsign") or "").upper()
+            reg = (a.get("registration") or "").upper()
+            if (
+                atype == qu
+                or (len(qu) >= 3 and atype.startswith(qu))
+                or cs == qu
+                or cs.startswith(qu)
+                or reg == qu
+                or hx == ql
+            ):
+                found[hx] = a
+
+    # 2. Query upstream APIs concurrently (airplanes.live supports /v2/type/{code}, /v2/reg/{reg}, /v2/callsign/{cs})
+    async def _al_get(url: str):
+        try:
+            r = await app.state.http.get(url, timeout=3.5)
+            if r.status_code == 200:
+                return rows_from_payload(r.json())
+        except (httpx.HTTPError, ValueError):
+            pass
+        return []
+
+    tasks = [
+        fetch_json(app.state.http, f"/v1/callsign/{qu}"),
+        fetch_json(app.state.http, f"/v1/aircraft/{ql}"),
+        _al_get(f"https://api.airplanes.live/v2/type/{qu}"),
+        _al_get(f"https://api.airplanes.live/v2/reg/{qu}"),
+        _al_get(f"https://api.airplanes.live/v2/callsign/{qu}"),
+    ]
+    results = await asyncio.gather(*tasks, return_exceptions=True)
+
+    for res in results:
+        if isinstance(res, Exception) or not res:
+            continue
+        rows = rows_from_payload(res) if isinstance(res, dict) else (res if isinstance(res, list) else [])
+        for raw in rows:
+            a = normalize_aircraft(raw)
+            if a["hex"] and a["latitude"] is not None and a["longitude"] is not None:
+                a["airline"] = airline_from_callsign(a.get("callsign"))
+                found.setdefault(a["hex"], a)
+
+    ac_list = list(found.values())[:250]
+    return {"aircraft": ac_list, "count": len(ac_list)}
+
 @app.get("/api/locations")
 def get_locations():
     with Session() as db:
