@@ -310,10 +310,43 @@ def compass_dir(lat1, lon1, lat2, lon2):
     b = (bearing_deg(lat1, lon1, lat2, lon2) + 360) % 360
     return ["N", "NE", "E", "SE", "S", "SW", "W", "NW"][round(b / 45) % 8]
 
+_TYPO_PREFIX_FIX = {
+    "IG0": "IGO", "AI0": "AIC", "AX0": "AXB", "AK0": "AKJ",
+    "SE0": "SEJ", "UK0": "VTI", "BA0": "BAW", "EK0": "UAE",
+    "QR0": "QTR", "EY0": "ETD", "SQ0": "SIA",
+}
+
+_ICAO_TO_IATA = {
+    "IGO": "6E", "AIC": "AI", "AXB": "IX", "AKJ": "QP", "SEJ": "SG", "VTI": "UK",
+    "UAE": "EK", "QTR": "QR", "ETD": "EY", "SIA": "SQ", "THY": "TK", "BAW": "BA",
+    "DLH": "LH", "AFR": "AF", "KLM": "KL", "CPA": "CX", "ANA": "NH", "QFA": "QF",
+    "AAL": "AA", "UAL": "UA", "DAL": "DL", "SWA": "WN", "JBU": "B6", "ACA": "AC",
+    "RYR": "FR", "EZY": "U2", "OMA": "WY", "GFA": "GF", "SVA": "SV", "KAC": "KU",
+    "ALK": "UL", "MAS": "MH", "THA": "TG", "FDX": "FX", "UPS": "5X",
+}
+
+_AIRLINE_ICAO.update({
+    "AXB": "Air India Express", "AKJ": "Akasa Air", "SEJ": "SpiceJet",
+    "VTI": "Vistara", "OMA": "Oman Air", "GFA": "Gulf Air", "SVA": "Saudia",
+    "ALK": "SriLankan", "MAS": "Malaysia Airlines", "THA": "Thai Airways",
+})
+
+
+def _clean_callsign_prefix(cs: str) -> str:
+    """Fix pilot FMS typos like IG01142 -> IGO1142."""
+    s = cs.strip().upper().replace(" ", "")
+    if len(s) >= 4 and s[:3] in _TYPO_PREFIX_FIX and s[3].isdigit():
+        return _TYPO_PREFIX_FIX[s[:3]] + s[3:]
+    m = re.match(r"^([A-Z]{2})0(\d{2,4}[A-Z]?)$", s)
+    if m and (m.group(1) + "O") in _AIRLINE_ICAO:
+        return m.group(1) + "O" + m.group(2)
+    return s
+
+
 def airline_from_callsign(call: Optional[str]) -> str:
     if not call:
         return "Other"
-    clean = call.strip().upper()
+    clean = _clean_callsign_prefix(call)
     m = re.match(r"^([A-Z]{3})", clean)
     if m and m.group(1) in _AIRLINE_ICAO:
         return _AIRLINE_ICAO[m.group(1)]
@@ -1057,12 +1090,39 @@ def delete_airport(airport_id: int):
         db.commit()
     return {"deleted": True}
 
+async def _warm_nearby_cache(lat: float, lon: float, r: float, name: str):
+    payload = await fetch_json(app.state.http, "/v1/flights/nearby", {"lat": lat, "lon": lon, "radius_nm": r})
+    if payload:
+        snap = _snapshot_from_rows(rows_from_payload(payload), lat, lon, r, name)
+        if snap["count"] > 0:
+            _put_nearby_cache(lat, lon, r, snap)
+
+
+def _get_nearby_cache_flex(lat: float, lon: float, r: float) -> Optional[dict]:
+    """Return exact cache hit, OR filter an existing larger-radius cache hit for the same coordinates."""
+    exact = _get_nearby_cache(lat, lon, r)
+    if exact:
+        return exact
+    prefix = f"{lat:.3f}:{lon:.3f}:"
+    now_m = time.monotonic()
+    with _CACHE_LOCK:
+        candidates = [
+            snap for k, (ts, snap) in _NEARBY_CACHE.items()
+            if k.startswith(prefix) and (now_m - ts) <= _NEARBY_TTL and (snap.get("radius_nm") or 0) >= r
+        ]
+    if not candidates:
+        return None
+    base = candidates[0]
+    ac = [a for a in (base.get("aircraft") or []) if (a.get("distance_nm") or 999) <= r]
+    return {**base, "count": len(ac), "aircraft": ac, "radius_nm": r, "source": "cache"}
+
+
 @app.get("/api/radar/airport/{code}")
 async def aircraft_near_airport(
     code:      str,
     radius_nm: float = Query(50, ge=1, le=500),
 ):
-    """Live aircraft near an airport code (ICAO preferred, IATA accepted)."""
+    """Live aircraft near an airport code — instant cache/world-cache response with background refresh."""
     code = code.strip().upper()
     lat = lon = name = None
     with Session() as db:
@@ -1075,9 +1135,38 @@ async def aircraft_near_airport(
         raise HTTPException(404, f"Could not resolve coordinates for airport {code}. "
                                  "Save it with explicit lat/lon via POST /api/airports.")
     r = _effective_radius_nm(radius_nm)
-    cached = _get_nearby_cache(lat, lon, r)
+
+    # 1. Exact or larger-radius nearby cache hit (0ms)
+    cached = _get_nearby_cache_flex(lat, lon, r)
     if cached:
         return {"airport": code, "name": name, **cached, "source": cached.get("source", "cache")}
+
+    # 2. If _WORLD_CACHE is warm, filter it immediately (~2ms) and warm the dedicated nearby cache in background
+    with _CACHE_LOCK:
+        w_hit = _WORLD_CACHE
+    if w_hit and (time.monotonic() - w_hit[0]) <= max(_WORLD_TTL * 2, 120):
+        ac = []
+        for a in w_hit[1].get("aircraft") or []:
+            if a.get("latitude") is None or a.get("longitude") is None:
+                continue
+            d = haversine_nm(lat, lon, a["latitude"], a["longitude"])
+            if d <= r:
+                item = dict(a)
+                item["distance_nm"] = round(d, 1)
+                item["direction"] = compass_dir(lat, lon, a["latitude"], a["longitude"])
+                item["airline"] = item.get("airline") or airline_from_callsign(item.get("callsign"))
+                ac.append(item)
+        if ac:
+            ac.sort(key=lambda x: x["distance_nm"] or 999)
+            asyncio.create_task(_warm_nearby_cache(lat, lon, r, name or code))
+            return {
+                "airport": code, "name": name, "count": len(ac), "aircraft": ac,
+                "center": {"lat": lat, "lon": lon}, "radius_nm": r,
+                "requested_radius_nm": radius_nm, "updated_at": now_utc().isoformat(),
+                "source": "world_cache",
+            }
+
+    # 3. Cold fallback: live FreeFlight fetch
     nearby_payload = await fetch_json(app.state.http, "/v1/flights/nearby",
                                       {"lat": lat, "lon": lon, "radius_nm": r})
     snap = _snapshot_from_rows(rows_from_payload(nearby_payload or {}), lat, lon, r, name or code)
@@ -1203,13 +1292,78 @@ def _ensure_airport_index():
     _AIRPORT_SEARCH_INDEX = out
 
 def _callsign_variants(cs: str) -> list[str]:
-    """IGO611H → also try IGO611 (India ADS-B often appends a letter)."""
-    out = [cs]
-    if len(cs) >= 4 and cs[-1].isalpha() and any(c.isdigit() for c in cs[:-1]):
-        stripped = cs[:-1]
-        if stripped not in out:
-            out.append(stripped)
+    """Handle IG01142->IGO1142, IGO611H->IGO611, IGO0903->IGO903, and 6E1142->IGO1142."""
+    raw = cs.strip().upper().replace(" ", "")
+    fixed = _clean_callsign_prefix(raw)
+    seeds = [fixed] if fixed == raw else [fixed, raw]
+
+    iata_to_icao = {v: k for k, v in _ICAO_TO_IATA.items()}
+    m_iata = re.match(r"^([A-Z0-9]{2})(\d+[A-Z]?)$", fixed)
+    if m_iata and m_iata.group(1) in iata_to_icao:
+        seeds.insert(0, iata_to_icao[m_iata.group(1)] + m_iata.group(2))
+
+    out: list[str] = []
+    for s in seeds:
+        if s not in out:
+            out.append(s)
+        if len(s) >= 4 and s[-1].isalpha() and any(c.isdigit() for c in s[:-1]):
+            if s[:-1] not in out:
+                out.append(s[:-1])
+        m_num = re.match(r"^([A-Z]{3})0+(\d+[A-Z]?)$", s)
+        if m_num:
+            no_zero = m_num.group(1) + m_num.group(2)
+            if no_zero not in out:
+                out.append(no_zero)
+            if no_zero[-1].isalpha() and no_zero[:-1] not in out:
+                out.append(no_zero[:-1])
     return out
+
+
+def _norm_stop(a: Optional[dict]) -> Optional[dict]:
+    if not isinstance(a, dict):
+        return None
+    iata = (a.get("iata") or a.get("iata_code") or "").strip().upper()
+    icao = (a.get("icao") or a.get("icao_code") or "").strip().upper()
+    code = iata or icao
+    if not code:
+        return None
+    lat = finite_number(a.get("latitude", a.get("lat")))
+    lon = finite_number(a.get("longitude", a.get("lon")))
+    name = a.get("name") or a.get("airport") or a.get("municipality")
+    if lat is None or lon is None or not name or not iata:
+        _ensure_airport_index()
+        la, lo, nm = _lookup_airport_local(code)
+        lat = lat if lat is not None else la
+        lon = lon if lon is not None else lo
+        name = name or nm
+        if not iata and _AIRPORTS_ICAO and code in _AIRPORTS_ICAO:
+            iata = (_AIRPORTS_ICAO[code].get("iata") or "").upper()
+    disp = iata or code
+    return {"code": disp, "icao": icao or None, "name": name or disp, "lat": lat, "lon": lon}
+
+
+def _leg_dict(orig: dict, dest: dict, source: Optional[str] = None) -> dict:
+    return {
+        "origin": orig["code"],
+        "destination": dest["code"],
+        "origin_name": orig["name"] or orig["code"],
+        "destination_name": dest["name"] or dest["code"],
+        "route": f"{orig['code']}–{dest['code']}",
+        "origin_lat": orig["lat"],
+        "origin_lon": orig["lon"],
+        "dest_lat": dest["lat"],
+        "dest_lon": dest["lon"],
+        "source": source,
+    }
+
+
+def _extract_legs_from_stops(stops: list[Optional[dict]], source: Optional[str] = None) -> list[dict]:
+    clean = [s for s in stops if s and s.get("code")]
+    return [
+        _leg_dict(clean[i], clean[i + 1], source)
+        for i in range(len(clean) - 1)
+        if clean[i]["code"] != clean[i + 1]["code"]
+    ]
 
 def _norm_stop(a: Optional[dict]) -> Optional[dict]:
     """Normalize an airport dict from hexdb / adsbdb / FreeFlight and backfill coords from airportsdata."""
@@ -1284,21 +1438,40 @@ def _parse_hexdb_legs(data, source: Optional[str] = None) -> list[dict]:
     return []
 
 
+def _parse_hexdb_legs(data, source: Optional[str] = None) -> list[dict]:
+    if not isinstance(data, dict):
+        return []
+    if isinstance(data.get("airports"), list) and len(data["airports"]) >= 2:
+        legs = _extract_legs_from_stops([_norm_stop(x) for x in data["airports"]], source)
+        if legs:
+            return legs
+    o = _norm_stop(data.get("origin"))
+    m = _norm_stop(data.get("midpoint"))
+    d = _norm_stop(data.get("destination"))
+    if o and m and d:
+        return _extract_legs_from_stops([o, m, d], source)
+    if o and d:
+        return [_leg_dict(o, d, source)]
+    route_codes = data.get("route")
+    if isinstance(route_codes, str) and "-" in route_codes:
+        stops = [
+            _norm_stop({"icao": c.strip()}) if len(c.strip()) == 4 else _norm_stop({"iata": c.strip()})
+            for c in route_codes.split("-") if c.strip()
+        ]
+        return _extract_legs_from_stops(stops, source)
+    return []
+
+
 def _parse_hexdb_route(data) -> dict:
     legs = _parse_hexdb_legs(data)
     if legs:
         res = dict(legs[0])
         res.pop("source", None)
         return res
-    return {
-        "origin": None, "destination": None,
-        "origin_name": None, "destination_name": None,
-        "route": None,
-    }
+    return {"origin": None, "destination": None, "origin_name": None, "destination_name": None, "route": None}
 
 
 def _adsbdb_as_hexdb(data):
-    """api.adsbdb.com/v0/callsign → hexdb v2 shape (preserving optional midpoint)."""
     fr = data.get("response") if isinstance(data, dict) else None
     fr = fr.get("flightroute") if isinstance(fr, dict) else None
     if not isinstance(fr, dict) or not isinstance(fr.get("origin"), dict) or not isinstance(fr.get("destination"), dict):
@@ -1399,6 +1572,37 @@ def _score_leg(lat, lon, track, dest_lat, dest_lon, orig_lat=None, orig_lon=None
     return detour + hdg_err * hdg_weight
 
 
+def _angle_diff(a: float, b: float) -> float:
+    return abs((a - b + 180) % 360 - 180)
+
+
+def _score_leg(lat, lon, track, dest_lat, dest_lon, orig_lat=None, orig_lon=None) -> Optional[float]:
+    if None in (lat, lon, track, dest_lat, dest_lon):
+        return 1.0
+    d_dest = haversine_nm(lat, lon, dest_lat, dest_lon)
+    hdg_err = _angle_diff(bearing_deg(lat, lon, dest_lat, dest_lon), track)
+
+    if None not in (orig_lat, orig_lon):
+        leg = haversine_nm(orig_lat, orig_lon, dest_lat, dest_lon)
+        d_orig = haversine_nm(orig_lat, orig_lon, lat, lon)
+        flown = d_orig + d_dest
+        if flown > leg * 1.25 + 35:
+            return None
+        # Reject if plane is behind origin flying TOWARD origin (e.g. COK->BLR tested against BLR->LKO)
+        if leg > 20 and d_orig > 12 and d_dest > leg:
+            brg_to_orig = bearing_deg(lat, lon, orig_lat, orig_lon)
+            orig_to_dest = bearing_deg(orig_lat, orig_lon, dest_lat, dest_lon)
+            if _angle_diff(brg_to_orig, track) < 60 and _angle_diff(brg_to_orig, orig_to_dest) < 60:
+                return None
+        detour = flown / max(leg, 10.0)
+    else:
+        detour = 1.0
+
+    if d_dest >= 25 and hdg_err > 85:
+        return None
+    return detour + hdg_err * (0.001 if d_dest < 25 else 0.006)
+
+
 def _route_fits_track(lat, lon, track, dest_lat, dest_lon, orig_lat=None, orig_lon=None) -> bool:
     return _score_leg(lat, lon, track, dest_lat, dest_lon, orig_lat, orig_lon) is not None
 
@@ -1453,6 +1657,87 @@ def _derive_route(rows) -> Optional[dict]:
         "route": None, "source": "track",
     }
 
+def _iata_flight_number(cs: str) -> Optional[str]:
+    """Only convert pure numeric ICAO callsigns (IGO1142 -> 6E1142).
+    Never convert alphanumeric ATC callsigns like QTR5B into fake flight numbers like QR5."""
+    clean = _clean_callsign_prefix(cs)
+    m = re.match(r"^([A-Z]{3})(\d{1,4})$", clean)
+    if m and m.group(1) in _ICAO_TO_IATA:
+        return f"{_ICAO_TO_IATA[m.group(1)]}{int(m.group(2))}"
+    return None
+
+
+async def _from_fr24_schedule(cs: str, reg: Optional[str] = None) -> list[dict]:
+    """Query FR24 by tail registration FIRST (exact physical airframe, handles QTR5B / A7-BAQ),
+    then fall back to IATA flight number."""
+    queries: list[tuple[str, str]] = []
+    if reg:
+        clean_reg = reg.strip().upper()
+        if re.match(r"^[A-Z0-9-]{3,10}$", clean_reg):
+            queries.append(("reg", clean_reg))
+    fn = _iata_flight_number(cs)
+    if fn:
+        queries.append(("flight", fn))
+    if not queries:
+        return []
+
+    headers = {
+        "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/126.0 Safari/537.36",
+        "Accept": "application/json",
+    }
+    legs: list[dict] = []
+    seen: set[tuple[str, str]] = set()
+
+    for fetch_by, q_val in queries:
+        try:
+            r = await app.state.http.get(
+                "https://api.flightradar24.com/common/v1/flight/list.json",
+                params={"fetchBy": fetch_by, "page": 1, "limit": 10, "query": q_val},
+                headers=headers,
+                timeout=3.5,
+            )
+            if r.status_code != 200:
+                continue
+            rows = (((r.json() or {}).get("result") or {}).get("response") or {}).get("data") or []
+            rows_sorted = sorted(
+                rows,
+                key=lambda item: (
+                    bool(((item.get("status") or {}).get("live"))),
+                    ((item.get("time") or {}).get("real") or {}).get("departure")
+                    or ((item.get("time") or {}).get("scheduled") or {}).get("departure")
+                    or 0,
+                ),
+                reverse=True,
+            )
+            for item in rows_sorted:
+                ap = item.get("airport") or {}
+                orig_raw, dest_raw = (ap.get("origin") or {}), (ap.get("destination") or {})
+                o = _norm_stop({
+                    "iata": (orig_raw.get("code") or {}).get("iata"),
+                    "icao": (orig_raw.get("code") or {}).get("icao"),
+                    "name": orig_raw.get("name"),
+                    "lat": (orig_raw.get("position") or {}).get("latitude"),
+                    "lon": (orig_raw.get("position") or {}).get("longitude"),
+                })
+                d = _norm_stop({
+                    "iata": (dest_raw.get("code") or {}).get("iata"),
+                    "icao": (dest_raw.get("code") or {}).get("icao"),
+                    "name": dest_raw.get("name"),
+                    "lat": (dest_raw.get("position") or {}).get("latitude"),
+                    "lon": (dest_raw.get("position") or {}).get("longitude"),
+                })
+                if o and d and o["code"] != d["code"]:
+                    pair = (o["code"], d["code"])
+                    if pair not in seen:
+                        seen.add(pair)
+                        legs.append(_leg_dict(o, d, "fr24"))
+            if legs:
+                break
+        except (httpx.HTTPError, ValueError, TypeError) as exc:
+            print(f"fr24 fallback failed for {fetch_by}={q_val}: {exc}")
+    return legs
+
+
 @app.get("/api/aircraft/route")
 async def aircraft_route(
     callsign: str = Query(..., min_length=2, max_length=16),
@@ -1460,17 +1745,24 @@ async def aircraft_route(
     lon: Optional[float] = Query(None, ge=-180, le=180),
     track: Optional[float] = Query(None, ge=0, le=360),
     hex: Optional[str] = Query(None, max_length=16),
+    reg: Optional[str] = Query(None, max_length=16),
 ):
-    """Resolve DEP→ARR across multi-leg providers, picking the leg matching live position & heading."""
-    cs = callsign.strip().upper()
+    cs = _clean_callsign_prefix(callsign)
     if any(c in cs for c in ("/", "\\", "?", "#")):
         raise HTTPException(422, "Invalid callsign")
+
+    if not reg and hex:
+        with Session() as db:
+            ac_row = db.get(Aircraft, hex.strip().lower())
+            if ac_row and ac_row.registration:
+                reg = ac_row.registration
+
     now_ts = time.monotonic()
     cached = _ROUTE_CACHE.get(cs)
     if cached and now_ts - cached[0] < _ROUTE_TTL_SECONDS:
         bundle = cached[1]
     else:
-        bundle = await _lookup_route(cs)
+        bundle = await _lookup_route(cs, reg=reg)
         if bundle["legs"]:
             if len(_ROUTE_CACHE) > 2000:
                 _ROUTE_CACHE.clear()
@@ -1483,31 +1775,33 @@ async def aircraft_route(
     else:
         best_leg, best_score = None, float("inf")
         for leg in legs:
-            sc = _score_leg(
-                lat, lon, track,
-                leg.get("dest_lat"), leg.get("dest_lon"),
-                leg.get("origin_lat"), leg.get("origin_lon"),
-            )
+            sc = _score_leg(lat, lon, track, leg.get("dest_lat"), leg.get("dest_lon"), leg.get("origin_lat"), leg.get("origin_lon"))
             if sc is not None and sc < best_score:
                 best_score, best_leg = sc, leg
         if best_leg:
             return {"callsign": cs, **best_leg}
 
-    # Every DB leg contradicted live telemetry — never splice raw["destination"] ("LKO") back in!
+        # Static DB route failed geometry check -> try live FR24 schedule before giving up
+        if not any(l.get("source") == "fr24" for l in legs):
+            fresh_legs = await _from_fr24_schedule(cs, reg=reg)
+            if fresh_legs:
+                bundle["legs"] = fresh_legs + legs
+                _ROUTE_CACHE[cs] = (now_ts, bundle)
+                for leg in fresh_legs:
+                    sc = _score_leg(lat, lon, track, leg.get("dest_lat"), leg.get("dest_lon"), leg.get("origin_lat"), leg.get("origin_lon"))
+                    if sc is not None and sc < best_score:
+                        best_score, best_leg = sc, leg
+                if best_leg:
+                    return {"callsign": cs, **best_leg}
+
     derived = _track_route(hex) if hex else None
     if derived:
         return {"callsign": cs, **derived, "unverified": True}
 
-    return {
-        "callsign": cs,
-        "origin": None, "destination": None,
-        "origin_name": None, "destination_name": None,
-        "route": None, "source": None,
-    }
+    return {"callsign": cs, "origin": None, "destination": None, "origin_name": None, "destination_name": None, "route": None, "source": None}
 
 
-async def _lookup_route(cs: str) -> dict:
-    """Gather all candidate legs concurrently from FreeFlight, adsbdb, and hexdb v2/v1."""
+async def _lookup_route(cs: str, reg: Optional[str] = None) -> dict:
     variants = _callsign_variants(cs)
 
     async def _from_freeflight(v: str):
@@ -1518,8 +1812,8 @@ async def _lookup_route(cs: str) -> dict:
             r = await app.state.http.get(f"https://api.adsbdb.com/v0/callsign/{v}", timeout=3.0)
             if r.status_code == 200:
                 return _parse_hexdb_legs(_adsbdb_as_hexdb(r.json()), "adsbdb")
-        except (httpx.HTTPError, ValueError, TypeError) as exc:
-            print(f"adsbdb route failed for {v}: {exc}")
+        except (httpx.HTTPError, ValueError, TypeError):
+            pass
         return []
 
     async def _from_hexdb_v2(v: str):
@@ -1527,8 +1821,8 @@ async def _lookup_route(cs: str) -> dict:
             r = await app.state.http.get(f"https://hexdb.io/api/v2/routes/{v}", timeout=3.0)
             if r.status_code == 200:
                 return _parse_hexdb_legs(r.json(), "hexdb")
-        except (httpx.HTTPError, ValueError, TypeError) as exc:
-            print(f"hexdb v2 route failed for {v}: {exc}")
+        except (httpx.HTTPError, ValueError, TypeError):
+            pass
         return []
 
     async def _from_hexdb_v1(v: str):
@@ -1544,12 +1838,7 @@ async def _lookup_route(cs: str) -> dict:
     seen_pairs: set[tuple[str, str]] = set()
 
     for v in variants:
-        batches = await asyncio.gather(
-            _from_freeflight(v),
-            _from_adsbdb(v),
-            _from_hexdb_v2(v),
-            _from_hexdb_v1(v),
-        )
+        batches = await asyncio.gather(_from_freeflight(v), _from_adsbdb(v), _from_hexdb_v2(v), _from_hexdb_v1(v))
         for batch in sorted(batches, key=lambda b: len(b), reverse=True):
             for leg in batch:
                 pair = (leg["origin"], leg["destination"])
@@ -1558,6 +1847,13 @@ async def _lookup_route(cs: str) -> dict:
                     all_legs.append(leg)
         if all_legs:
             break
+
+    if not all_legs:
+        for leg in await _from_fr24_schedule(variants[0], reg=reg):
+            pair = (leg["origin"], leg["destination"])
+            if pair not in seen_pairs:
+                seen_pairs.add(pair)
+                all_legs.append(leg)
 
     first = all_legs[0] if all_legs else {}
     return {
