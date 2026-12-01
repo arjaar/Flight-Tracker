@@ -1100,13 +1100,16 @@ def _get_nearby_cache_flex(lat: float, lon: float, r: float) -> Optional[dict]:
     ac = [a for a in (base.get("aircraft") or []) if (a.get("distance_nm") or 999) <= r]
     return {**base, "count": len(ac), "aircraft": ac, "radius_nm": r, "source": "cache"}
 
-
+_FF_SEM = asyncio.Semaphore(2)
 async def _fetch_nearby_merged(lat: float, lon: float, r: float) -> list[dict]:
     """Query FreeFlight and airplanes.live concurrently, merging by ICAO hex."""
     async def _ff():
-        return rows_from_payload(
-            await fetch_json(app.state.http, "/v1/flights/nearby", {"lat": lat, "lon": lon, "radius_nm": r})
-        )
+        async with _FF_SEM:
+            res = rows_from_payload(
+                await fetch_json(app.state.http, "/v1/flights/nearby", {"lat": lat, "lon": lon, "radius_nm": r})
+            )
+            await asyncio.sleep(0.35)
+            return res
 
     async def _al():
         try:
