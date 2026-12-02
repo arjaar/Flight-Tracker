@@ -225,13 +225,33 @@ def normalize_aircraft(row: dict) -> dict:
         "position_source": row.get("position_source"),
     }
 
-async def fetch_json(client: httpx.AsyncClient, path: str, params=None):
+_FF_FAILS = 0
+_FF_OPEN_UNTIL = 0.0
+_FF_CB_THRESHOLD = 2
+_FF_CB_COOLDOWN_S = 45.0
+
+
+async def fetch_json(client: httpx.AsyncClient, path: str, params=None, timeout: float = 2.5):
+    global _FF_FAILS, _FF_OPEN_UNTIL
+    now_m = time.monotonic()
+    if now_m < _FF_OPEN_UNTIL:
+        return None
     try:
-        r = await client.get(f"{FREEFLIGHT_URL}{path}", params=params)
+        r = await client.get(f"{FREEFLIGHT_URL}{path}", params=params, timeout=timeout)
+        if r.status_code >= 500 or r.status_code == 429:
+            _FF_FAILS += 1
+            if _FF_FAILS >= _FF_CB_THRESHOLD:
+                _FF_OPEN_UNTIL = now_m + _FF_CB_COOLDOWN_S
+                print(f"FreeFlight circuit breaker OPEN for {_FF_CB_COOLDOWN_S}s ({r.status_code} on {path})")
+            return None
         r.raise_for_status()
+        _FF_FAILS = 0
         return r.json()
     except (httpx.HTTPError, ValueError) as exc:
-        print(f"FreeFlight request failed {path}: {exc}")
+        _FF_FAILS += 1
+        if _FF_FAILS >= _FF_CB_THRESHOLD:
+            _FF_OPEN_UNTIL = now_m + _FF_CB_COOLDOWN_S
+            print(f"FreeFlight circuit breaker OPEN for {_FF_CB_COOLDOWN_S}s ({exc})")
         return None
 
 def rows_from_payload(payload):
@@ -1101,21 +1121,25 @@ def _get_nearby_cache_flex(lat: float, lon: float, r: float) -> Optional[dict]:
     return {**base, "count": len(ac), "aircraft": ac, "radius_nm": r, "source": "cache"}
 
 _FF_SEM = asyncio.Semaphore(2)
+
+
 async def _fetch_nearby_merged(lat: float, lon: float, r: float) -> list[dict]:
-    """Query FreeFlight and airplanes.live concurrently, merging by ICAO hex."""
+    """Race FreeFlight + airplanes.live; once airplanes.live succeeds, cap extra wait on FreeFlight at 0.6s."""
     async def _ff():
+        if time.monotonic() < _FF_OPEN_UNTIL:
+            return []
         async with _FF_SEM:
             res = rows_from_payload(
-                await fetch_json(app.state.http, "/v1/flights/nearby", {"lat": lat, "lon": lon, "radius_nm": r})
+                await fetch_json(app.state.http, "/v1/flights/nearby", {"lat": lat, "lon": lon, "radius_nm": r}, timeout=2.2)
             )
-            await asyncio.sleep(0.35)
+            await asyncio.sleep(0.25)
             return res
 
     async def _al():
         try:
             resp = await app.state.http.get(
                 f"https://api.airplanes.live/v2/point/{lat:.4f}/{lon:.4f}/{int(min(r, 250))}",
-                timeout=3.5,
+                timeout=2.5,
             )
             if resp.status_code == 200:
                 return rows_from_payload(resp.json())
@@ -1123,7 +1147,21 @@ async def _fetch_nearby_merged(lat: float, lon: float, r: float) -> list[dict]:
             pass
         return []
 
-    ff_rows, al_rows = await asyncio.gather(_ff(), _al())
+    ff_task = asyncio.create_task(_ff())
+    al_rows = await _al()
+
+    if ff_task.done():
+        ff_rows = ff_task.result()
+    elif al_rows:
+        # Primary feed already has aircraft — don't let a slow secondary feed stall the UI
+        try:
+            ff_rows = await asyncio.wait_for(ff_task, timeout=0.6)
+        except asyncio.TimeoutError:
+            ff_task.cancel()
+            ff_rows = []
+    else:
+        ff_rows = await ff_task
+
     by_hex: dict[str, dict] = {}
     for raw in al_rows + ff_rows:
         hx = str(raw.get("hex") or raw.get("icao24") or "").strip().lower()
@@ -1450,12 +1488,19 @@ async def search_aircraft(q: str):
 
 @app.get("/api/aircraft/{hex_id}/live")
 async def aircraft_live(hex_id: str):
-    """Live telemetry for one hex (bypasses radar snapshot cache)."""
+    """Live telemetry for one hex — FreeFlight with instant airplanes.live fallback."""
     hx = hex_id.strip().lower()
     if not hx or len(hx) > 16 or any(c in hx for c in ("/", "\\", "?", "#")):
         raise HTTPException(422, "Invalid ICAO hex")
-    payload = await fetch_json(app.state.http, f"/v1/aircraft/{hx}")
+    payload = await fetch_json(app.state.http, f"/v1/aircraft/{hx}", timeout=1.5)
     rows = rows_from_payload(payload)
+    if not rows:
+        try:
+            r = await app.state.http.get(f"https://api.airplanes.live/v2/hex/{hx}", timeout=2.0)
+            if r.status_code == 200:
+                rows = rows_from_payload(r.json())
+        except (httpx.HTTPError, ValueError):
+            pass
     if not rows:
         raise HTTPException(404, "Aircraft not found")
     return normalize_aircraft(rows[0])
