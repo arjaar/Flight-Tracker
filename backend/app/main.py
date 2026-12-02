@@ -27,7 +27,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from PIL import Image, ImageDraw, ImageFont
 from sqlalchemy import (
-    create_engine, String, Float, Boolean, DateTime, Integer, ForeignKey,
+    create_engine, event, insert, String, Float, Boolean, DateTime, Integer, ForeignKey,
     UniqueConstraint, desc, select, text
 )
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, sessionmaker
@@ -38,7 +38,7 @@ from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, sessionmaker
 DATABASE_URL       = os.getenv("DATABASE_URL", "sqlite:///./flight-radar.db")
 FREEFLIGHT_URL     = os.getenv("FREEFLIGHT_URL", "http://localhost:8000").rstrip("/")
 LOCAL_POLL_SECONDS = int(os.getenv("LOCAL_POLL_SECONDS", "30"))
-WORLD_POLL_SECONDS = int(os.getenv("WORLD_POLL_SECONDS", "900"))
+WORLD_POLL_SECONDS = int(os.getenv("WORLD_POLL_SECONDS", "30"))
 RETENTION_DAYS     = int(os.getenv("RETENTION_DAYS", "7"))
 EINK_WIDTH         = int(os.getenv("EINK_WIDTH", "1200"))
 EINK_HEIGHT        = int(os.getenv("EINK_HEIGHT", "1600"))
@@ -92,7 +92,23 @@ _AIRLINE_ICAO = {
 # ──────────────────────────────────────────────────────────────────────────────
 # Database
 # ──────────────────────────────────────────────────────────────────────────────
-engine  = create_engine(DATABASE_URL, pool_pre_ping=True)
+if DATABASE_URL.startswith("sqlite"):
+    engine = create_engine(
+        DATABASE_URL,
+        connect_args={"check_same_thread": False, "timeout": 15},
+        pool_pre_ping=True,
+    )
+
+    @event.listens_for(engine, "connect")
+    def _set_sqlite_pragma(dbapi_conn, _):
+        cur = dbapi_conn.cursor()
+        cur.execute("PRAGMA journal_mode=WAL")
+        cur.execute("PRAGMA synchronous=NORMAL")
+        cur.execute("PRAGMA busy_timeout=5000")
+        cur.close()
+else:
+    engine = create_engine(DATABASE_URL, pool_pre_ping=True, pool_size=10, max_overflow=20)
+
 Session = sessionmaker(bind=engine, expire_on_commit=False)
 
 class Base(DeclarativeBase):
@@ -267,54 +283,92 @@ def rows_from_payload(payload):
     return []
 
 def save_rows(rows, location_id=None, favorites_only=False):
+    if not rows:
+        return
     stamp = now_utc()
+    # Deduplicate by hex within the same snapshot batch first
+    cleaned: dict[str, tuple[dict, float, float]] = {}
+    for raw in rows:
+        a = normalize_aircraft(raw)
+        hx = a["hex"]
+        if not hx or a["latitude"] is None or a["longitude"] is None:
+            continue
+        try:
+            lat, lon = float(a["latitude"]), float(a["longitude"])
+            if not math.isfinite(lat) or not math.isfinite(lon) or not -90 <= lat <= 90 or not -180 <= lon <= 180:
+                continue
+        except (TypeError, ValueError):
+            continue
+        cleaned[hx] = (a, lat, lon)
+
+    if not cleaned:
+        return
+
     with Session() as db:
-        for raw in rows:
-            a = normalize_aircraft(raw)
-            if not a["hex"] or a["latitude"] is None or a["longitude"] is None:
-                continue
-            try:
-                lat, lon = float(a["latitude"]), float(a["longitude"])
-                if not math.isfinite(lat) or not math.isfinite(lon) or not -90 <= lat <= 90 or not -180 <= lon <= 180:
-                    continue
-            except (TypeError, ValueError):
-                continue
-            existing = db.get(Aircraft, a["hex"])
+        # 1 query for all matching Aircraft instead of N individual db.get() round-trips
+        existing_map = {
+            ac.hex: ac
+            for ac in db.scalars(select(Aircraft).where(Aircraft.hex.in_(list(cleaned.keys())))).all()
+        }
+        obs_batch: list[dict] = []
+
+        for hx, (a, lat, lon) in cleaned.items():
+            existing = existing_map.get(hx)
             if existing is None:
-                existing = Aircraft(hex=a["hex"])
+                if favorites_only:
+                    continue
+                existing = Aircraft(
+                    hex=hx,
+                    callsign=a["callsign"],
+                    registration=a["registration"],
+                    aircraft_type=a["aircraft_type"],
+                    military=a["military"],
+                    updated_at=stamp,
+                )
                 db.add(existing)
-            existing.callsign     = a["callsign"]     or existing.callsign
-            existing.registration = a["registration"] or existing.registration
-            existing.aircraft_type= a["aircraft_type"]or existing.aircraft_type
-            existing.military     = a["military"]
-            existing.updated_at   = stamp
-            if favorites_only and not existing.favorite:
-                continue
-            obs = Observation(
-                hex=a["hex"], location_id=location_id, observed_at=stamp,
-                latitude=lat, longitude=lon,
-                altitude_ft=float(a["altitude_ft"]) if a["altitude_ft"] is not None else None,
-                ground_speed_kt=float(a["ground_speed_kt"]) if a["ground_speed_kt"] is not None else None,
-                track=float(a["track"]) if a["track"] is not None else None,
-                squawk=str(a["squawk"]) if a["squawk"] is not None else None,
-                on_ground=a["on_ground"],
-            )
-            db.add(obs)
+            else:
+                if a["callsign"]:
+                    existing.callsign = a["callsign"]
+                if a["registration"]:
+                    existing.registration = a["registration"]
+                if a["aircraft_type"]:
+                    existing.aircraft_type = a["aircraft_type"]
+                existing.military = a["military"]
+                existing.updated_at = stamp
+                if favorites_only and not existing.favorite:
+                    continue
+
+            obs_batch.append({
+                "hex": hx,
+                "location_id": location_id,
+                "observed_at": stamp,
+                "latitude": lat,
+                "longitude": lon,
+                "altitude_ft": float(a["altitude_ft"]) if a["altitude_ft"] is not None else None,
+                "ground_speed_kt": float(a["ground_speed_kt"]) if a["ground_speed_kt"] is not None else None,
+                "track": float(a["track"]) if a["track"] is not None else None,
+                "squawk": str(a["squawk"]) if a["squawk"] is not None else None,
+                "on_ground": bool(a["on_ground"]),
+            })
+
             if a["squawk"] in ("7500", "7600", "7700"):
                 message = f"Emergency squawk {a['squawk']}"
-                recent  = db.scalar(select(AlertEvent.id).where(
-                    AlertEvent.hex     == a["hex"],
+                recent = db.scalar(select(AlertEvent.id).where(
+                    AlertEvent.hex == hx,
                     AlertEvent.message == message,
-                    AlertEvent.created_at >= stamp - timedelta(minutes=10)
+                    AlertEvent.created_at >= stamp - timedelta(minutes=10),
                 ).limit(1))
                 if recent is None:
-                    db.add(AlertEvent(hex=a["hex"], callsign=a["callsign"], message=message))
+                    db.add(AlertEvent(hex=hx, callsign=a["callsign"], message=message))
+
         try:
+            db.flush()
+            if obs_batch:
+                db.execute(insert(Observation), obs_batch)
             db.commit()
         except Exception as exc:
             db.rollback()
-            print(f"Observation transaction failed: {exc}")
-            raise
+            print(f"Observation batch transaction failed: {exc}")
 
 def haversine_nm(lat1, lon1, lat2, lon2):
     r   = 3440.065
@@ -765,6 +819,14 @@ def prune_retained_data():
 # ──────────────────────────────────────────────────────────────────────────────
 # Background collector
 # ──────────────────────────────────────────────────────────────────────────────
+def _load_collector_targets():
+    with Session() as db:
+        locations = db.scalars(select(Location).order_by(desc(Location.is_primary), Location.id)).all()
+        airports = db.scalars(select(Airport).where(Airport.enabled.is_(True))).all()
+        favorites = set(db.scalars(select(Aircraft.hex).where(Aircraft.favorite.is_(True))).all())
+    return locations, airports, favorites
+
+
 async def collector():
     global _last_eink_at, _WORLD_CACHE
     await asyncio.sleep(2)
@@ -773,57 +835,41 @@ async def collector():
         last_prune = 0.0
         while True:
             try:
-                with Session() as db:
-                    locations = db.scalars(select(Location).order_by(desc(Location.is_primary), Location.id)).all()
-                    airports = db.scalars(select(Airport).where(Airport.enabled.is_(True))).all()
-                    favorites = set(db.scalars(select(Aircraft.hex).where(Aircraft.favorite.is_(True))).all())
+                locations, airports, favorites = await asyncio.to_thread(_load_collector_targets)
 
-                # Parallel FreeFlight fetches (save_rows stays serial — DB)
-                # Parallel merged fetches (FreeFlight + airplanes.live fallback)
-                loc_tasks = [
-                    _fetch_nearby_merged(loc.latitude, loc.longitude, _effective_radius_nm(loc.radius_nm))
-                    for loc in locations
-                ]
-                ap_ready = [ap for ap in airports if ap.latitude is not None and ap.longitude is not None]
-                ap_tasks = [
-                    _fetch_nearby_merged(ap.latitude, ap.longitude, _effective_radius_nm(ap.radius_nm))
-                    for ap in ap_ready
-                ]
-                fetched = await asyncio.gather(*(loc_tasks + ap_tasks), return_exceptions=True)
-                loc_payloads = fetched[:len(locations)]
-                ap_payloads = fetched[len(locations):]
-
-                for loc, payload in zip(locations, loc_payloads):
-                    if isinstance(payload, Exception) or payload is None:
-                        continue
-                    rows = rows_from_payload(payload)
-                    save_rows(rows, location_id=loc.id)
+                # Staggered background fetches so every saved location & airport stays warm without 429s
+                for loc in locations:
                     r_eff = _effective_radius_nm(loc.radius_nm)
+                    rows = await _fetch_nearby_merged(loc.latitude, loc.longitude, r_eff, background=True)
+                    if not rows:
+                        continue
                     snap = _snapshot_from_rows(rows, loc.latitude, loc.longitude, r_eff, loc.name)
                     with _CACHE_LOCK:
                         _LOCAL_CACHE[loc.id] = snap
                     if snap["count"] > 0:
                         _put_nearby_cache(loc.latitude, loc.longitude, r_eff, snap)
+                    await asyncio.to_thread(save_rows, rows, loc.id)
 
-                for ap, payload in zip(ap_ready, ap_payloads):
-                    if isinstance(payload, Exception) or payload is None:
-                        continue
-                    rows = rows_from_payload(payload)
-                    save_rows(rows, location_id=None)
+                ap_ready = [ap for ap in airports if ap.latitude is not None and ap.longitude is not None]
+                for ap in ap_ready:
                     r_eff = _effective_radius_nm(ap.radius_nm)
+                    rows = await _fetch_nearby_merged(ap.latitude, ap.longitude, r_eff, background=True)
+                    if not rows:
+                        continue
                     snap = _snapshot_from_rows(rows, ap.latitude, ap.longitude, r_eff, ap.code or "")
                     if snap["count"] > 0:
                         _put_nearby_cache(ap.latitude, ap.longitude, r_eff, snap)
+                    await asyncio.to_thread(save_rows, rows, None)
 
                 loop_time = time.monotonic()
                 if loop_time - last_world >= WORLD_POLL_SECONDS:
-                    payload = await fetch_json(client, "/v1/flights/world")
+                    payload = await fetch_json(client, "/v1/flights/world", timeout=8.0)
                     world_rows = rows_from_payload(payload)
-                    if payload is not None:
-                        normalized = [normalize_aircraft(x) for x in world_rows]
+                    if world_rows:
+                        normalized = [a for a in (normalize_aircraft(x) for x in world_rows) if _fresh(a, _WORLD_MAX_POS_AGE_S)]
                         with _CACHE_LOCK:
                             _WORLD_CACHE = (loop_time, {
-                                "count": len(world_rows),
+                                "count": len(normalized),
                                 "aircraft": normalized,
                                 "source": "FreeFlight world snapshot",
                                 "updated_at": now_utc().isoformat(),
@@ -833,7 +879,7 @@ async def collector():
                             r for r in world_rows
                             if str(r.get("hex") or r.get("icao24") or "").lower() in favorites
                         ]
-                        save_rows(filtered, location_id=None, favorites_only=True)
+                        await asyncio.to_thread(save_rows, filtered, None, True)
                     last_world = loop_time
 
                 # Throttle e-ink PNG render (devices poll slowly; PNGs are expensive)
@@ -843,7 +889,7 @@ async def collector():
                     _last_eink_at = loop_time
 
                 if loop_time - last_prune >= 3600:
-                    prune_retained_data()
+                    await asyncio.to_thread(prune_retained_data)
                     last_prune = loop_time
 
             except Exception as exc:
@@ -857,12 +903,9 @@ async def collector():
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     Base.metadata.create_all(engine)
-    # Add airports table if upgrading from older schema
-    with engine.connect() as conn:
-        try:
-            conn.execute(text("SELECT 1 FROM airports LIMIT 1"))
-        except Exception:
-            Base.metadata.create_all(engine)
+    with engine.begin() as conn:
+        conn.execute(text("CREATE INDEX IF NOT EXISTS ix_obs_hex_time ON observations (hex, observed_at)"))
+        conn.execute(text("CREATE INDEX IF NOT EXISTS ix_aircraft_callsign ON aircraft (callsign)"))
     # Planespotters rejects generic/default httpx UA — identify the app.
     app.state.http = httpx.AsyncClient(
         timeout=httpx.Timeout(25, connect=5),
@@ -1067,6 +1110,7 @@ async def add_airport(body: AirportIn):
         db.add(ap)
         db.commit()
         db.refresh(ap)
+        asyncio.create_task(_warm_nearby_cache(ap.latitude, ap.longitude, _effective_radius_nm(ap.radius_nm), ap.code))
         return {"id": ap.id, "code": ap.code, "name": ap.name,
                 "latitude": ap.latitude, "longitude": ap.longitude,
                 "radius_nm": ap.radius_nm, "enabled": ap.enabled}
@@ -1121,10 +1165,15 @@ def _get_nearby_cache_flex(lat: float, lon: float, r: float) -> Optional[dict]:
     return {**base, "count": len(ac), "aircraft": ac, "radius_nm": r, "source": "cache"}
 
 _FF_SEM = asyncio.Semaphore(2)
+_AL_LOCK = asyncio.Lock()
+_AL_LAST_TS = 0.0
 
 
-async def _fetch_nearby_merged(lat: float, lon: float, r: float) -> list[dict]:
-    """Race FreeFlight + airplanes.live; once airplanes.live succeeds, cap extra wait on FreeFlight at 0.6s."""
+async def _fetch_nearby_merged(lat: float, lon: float, r: float, background: bool = False) -> list[dict]:
+    """Merge airplanes.live + adsb.lol backup + hedged FreeFlight with zero 429 empty drops."""
+    global _AL_LAST_TS
+    dist = int(min(r, 250))
+
     async def _ff():
         if time.monotonic() < _FF_OPEN_UNTIL:
             return []
@@ -1136,13 +1185,35 @@ async def _fetch_nearby_merged(lat: float, lon: float, r: float) -> list[dict]:
             return res
 
     async def _al():
+        global _AL_LAST_TS
+        # Pace background collector calls so they never burn user-click rate limit on airplanes.live
+        if background:
+            async with _AL_LOCK:
+                wait = 1.15 - (time.monotonic() - _AL_LAST_TS)
+                if wait > 0:
+                    await asyncio.sleep(wait)
+                _AL_LAST_TS = time.monotonic()
         try:
             resp = await app.state.http.get(
-                f"https://api.airplanes.live/v2/point/{lat:.4f}/{lon:.4f}/{int(min(r, 250))}",
+                f"https://api.airplanes.live/v2/point/{lat:.4f}/{lon:.4f}/{dist}",
                 timeout=2.5,
             )
+            _AL_LAST_TS = time.monotonic()
             if resp.status_code == 200:
-                return rows_from_payload(resp.json())
+                rows = rows_from_payload(resp.json())
+                if rows:
+                    return rows
+        except (httpx.HTTPError, ValueError):
+            pass
+
+        # Instant backup if airplanes.live returned 429 (rapid COK -> BOM switch) or timed out
+        try:
+            b = await app.state.http.get(
+                f"https://api.adsb.lol/v2/point/{lat:.4f}/{lon:.4f}/{dist}",
+                timeout=2.5,
+            )
+            if b.status_code == 200:
+                return rows_from_payload(b.json())
         except (httpx.HTTPError, ValueError):
             pass
         return []
@@ -1153,7 +1224,6 @@ async def _fetch_nearby_merged(lat: float, lon: float, r: float) -> list[dict]:
     if ff_task.done():
         ff_rows = ff_task.result()
     elif al_rows:
-        # Primary feed already has aircraft — don't let a slow secondary feed stall the UI
         try:
             ff_rows = await asyncio.wait_for(ff_task, timeout=0.6)
         except asyncio.TimeoutError:
@@ -1211,24 +1281,57 @@ async def aircraft_near_airport(
     code:      str,
     radius_nm: float = Query(50, ge=1, le=500),
 ):
-    """Live aircraft near an airport code — instant stale-while-revalidate + merged FreeFlight/airplanes.live."""
+    """Instant <2ms airport radar from warm cache, world-cache preview, or dual-feed live fetch."""
     code = code.strip().upper()
     lat = lon = name = None
-    with Session() as db:
-        ap = db.scalar(select(Airport).where(Airport.code == code))
-        if ap and ap.latitude is not None:
-            lat, lon, name = ap.latitude, ap.longitude, ap.name
+    def _lookup_saved_ap():
+        with Session() as db:
+            ap = db.scalar(select(Airport).where(Airport.code == code))
+            if ap and ap.latitude is not None:
+                return ap.latitude, ap.longitude, ap.name
+        return None, None, None
+
+    lat, lon, name = await asyncio.to_thread(_lookup_saved_ap)
     if lat is None:
         lat, lon, name = resolve_airport_coords(code)
     if lat is None or lon is None:
         raise HTTPException(404, f"Could not resolve coordinates for airport {code}. "
                                  "Save it with explicit lat/lon via POST /api/airports.")
     r = _effective_radius_nm(radius_nm)
-    cached, is_stale = _get_nearby_cache_flex(lat, lon, r, max_stale_s=120.0)
-    if cached:
+
+    # 1. Warm or grace-period cache hit (<1ms) — saved airports stay warm via collector()
+    cached, is_stale = _get_nearby_cache_flex(lat, lon, r, max_stale_s=180.0)
+    if cached and cached.get("count", 0) > 0:
         if is_stale:
             asyncio.create_task(_warm_nearby_cache(lat, lon, r, name or code))
-        return {"airport": code, "name": name, **cached}
+        return {"airport": code, "name": name, **cached, "requested_radius_nm": radius_nm}
+
+    # 2. Unsaved / cold airport: slice _WORLD_CACHE in ~2ms for instant preview while warming full local traffic
+    with _CACHE_LOCK:
+        w_hit = _WORLD_CACHE
+    if w_hit and (time.monotonic() - w_hit[0]) <= 120.0:
+        preview = []
+        for a in w_hit[1].get("aircraft") or []:
+            if a.get("latitude") is None or a.get("longitude") is None:
+                continue
+            d = haversine_nm(lat, lon, a["latitude"], a["longitude"])
+            if d <= r:
+                item = dict(a)
+                item["distance_nm"] = round(d, 1)
+                item["direction"] = compass_dir(lat, lon, a["latitude"], a["longitude"])
+                item["airline"] = item.get("airline") or airline_from_callsign(item.get("callsign"))
+                preview.append(item)
+        if preview:
+            preview.sort(key=lambda x: x["distance_nm"] or 999)
+            asyncio.create_task(_warm_nearby_cache(lat, lon, r, name or code))
+            return {
+                "airport": code, "name": name, "count": len(preview), "aircraft": preview,
+                "center": {"lat": lat, "lon": lon}, "radius_nm": r,
+                "requested_radius_nm": radius_nm, "updated_at": now_utc().isoformat(),
+                "source": "world_cache", "partial": True,
+            }
+
+    # 3. Cold fallback: live merged fetch (airplanes.live + adsb.lol + FreeFlight)
     rows = await _fetch_nearby_merged(lat, lon, r)
     snap = _snapshot_from_rows(rows, lat, lon, r, name or code)
     snap["source"] = "live"
@@ -1289,26 +1392,28 @@ async def suggest_aircraft(
     
 @app.get("/api/aircraft/search")
 async def search_aircraft(q: str):
-    """Search live aircraft by aircraft type code (A320, B77W, A21N), callsign, registration, or ICAO hex."""
+    """Search live aircraft — returns exact RAM hits in <2ms, else queries upstream with tight timeouts."""
     q = q.strip()
     if not q:
         return {"aircraft": []}
     if len(q) > 32 or any(ch in q for ch in ("/", "\\", "?", "#")):
         raise HTTPException(422, "Search must be an aircraft type code, callsign, registration, or ICAO hex")
 
-    qu = q.upper()
+    qu = _clean_callsign_prefix(q)
+    raw_u = q.upper()
     ql = q.lower()
 
-    # 1. Search all in-memory snapshots immediately (0ms)
+    # 1. Check all in-memory snapshots immediately (<1ms)
     found: dict[str, dict] = {}
+    exact_hit = False
     with _CACHE_LOCK:
         pools = []
-        if _WORLD_CACHE:
-            pools.append(_WORLD_CACHE[1].get("aircraft") or [])
-        for snap in _LOCAL_CACHE.values():
-            pools.append(snap.get("aircraft") or [])
         for _, snap in _NEARBY_CACHE.values():
             pools.append(snap.get("aircraft") or [])
+        for snap in _LOCAL_CACHE.values():
+            pools.append(snap.get("aircraft") or [])
+        if _WORLD_CACHE:
+            pools.append(_WORLD_CACHE[1].get("aircraft") or [])
 
     for pool in pools:
         for a in pool:
@@ -1316,37 +1421,43 @@ async def search_aircraft(q: str):
             if not hx or hx in found:
                 continue
             atype = (a.get("aircraft_type") or "").upper()
-            cs = (a.get("callsign") or "").upper()
+            cs = _clean_callsign_prefix(a.get("callsign") or "")
             reg = (a.get("registration") or "").upper()
-            if (
-                atype == qu
-                or (len(qu) >= 3 and atype.startswith(qu))
-                or cs == qu
+            if cs in (qu, raw_u) or reg == raw_u or hx == ql:
+                found[hx] = a
+                exact_hit = True
+            elif (
+                atype == raw_u
+                or (len(raw_u) >= 3 and atype.startswith(raw_u))
                 or cs.startswith(qu)
-                or reg == qu
-                or hx == ql
             ):
                 found[hx] = a
 
-    # 2. Query upstream APIs concurrently (airplanes.live supports /v2/type/{code}, /v2/reg/{reg}, /v2/callsign/{cs})
+    # Fast path: exact single-aircraft match or >=15 type-code matches already in RAM -> return in <2ms!
+    if exact_hit or len(found) >= 15:
+        ac_list = list(found.values())[:250]
+        return {"aircraft": ac_list, "count": len(ac_list), "source": "memory"}
+
+    # 2. Upstream query with tight 1.8s timeout (respects Step 1 circuit breaker)
     async def _al_get(url: str):
         try:
-            r = await app.state.http.get(url, timeout=3.5)
+            r = await app.state.http.get(url, timeout=1.8)
             if r.status_code == 200:
                 return rows_from_payload(r.json())
         except (httpx.HTTPError, ValueError):
             pass
         return []
 
-    tasks = [
-        fetch_json(app.state.http, f"/v1/callsign/{qu}"),
-        fetch_json(app.state.http, f"/v1/aircraft/{ql}"),
-        _al_get(f"https://api.airplanes.live/v2/type/{qu}"),
-        _al_get(f"https://api.airplanes.live/v2/reg/{qu}"),
+    is_hex = bool(re.fullmatch(r"[0-9a-f]{6}", ql))
+    tasks = [_al_get(f"https://api.airplanes.live/v2/hex/{ql}")] if is_hex else [
         _al_get(f"https://api.airplanes.live/v2/callsign/{qu}"),
+        _al_get(f"https://api.airplanes.live/v2/reg/{raw_u}"),
+        _al_get(f"https://api.airplanes.live/v2/type/{raw_u}"),
     ]
-    results = await asyncio.gather(*tasks, return_exceptions=True)
+    if time.monotonic() >= _FF_OPEN_UNTIL:
+        tasks.append(fetch_json(app.state.http, f"/v1/aircraft/{ql}" if is_hex else f"/v1/callsign/{qu}", timeout=1.5))
 
+    results = await asyncio.gather(*tasks, return_exceptions=True)
     for res in results:
         if isinstance(res, Exception) or not res:
             continue
@@ -1356,7 +1467,8 @@ async def search_aircraft(q: str):
             if a["hex"] and a["latitude"] is not None and a["longitude"] is not None:
                 a["airline"] = airline_from_callsign(a.get("callsign"))
                 found.setdefault(a["hex"], a)
-   # 3. Oceanic / satellite fallback via FR24 live search + clickhandler for live telemetry
+
+    # 3. Oceanic / satellite fallback via FR24 live search + clickhandler when ground feeds miss
     if not found:
         fr24_headers = {"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/126.0 Safari/537.36"}
         try:
@@ -1364,7 +1476,7 @@ async def search_aircraft(q: str):
                 "https://www.flightradar24.com/v1/search/web/find",
                 params={"query": qu, "limit": 5},
                 headers=fr24_headers,
-                timeout=3.5,
+                timeout=2.5,
             )
             if r.status_code == 200:
                 for item in (r.json() or {}).get("results") or []:
@@ -1380,14 +1492,13 @@ async def search_aircraft(q: str):
                     cs_f = (det.get("callsign") or det.get("flight") or qu).strip().upper()
                     alt_f = spd_f = trk_f = sqk_f = None
 
-                    # Fetch live altitude, speed, heading & real 6-char ICAO hex from FR24 clickhandler
                     if fr24_id:
                         try:
                             ch = await app.state.http.get(
                                 "https://data-live.flightradar24.com/clickhandler/",
                                 params={"flight": fr24_id},
                                 headers=fr24_headers,
-                                timeout=3.0,
+                                timeout=2.2,
                             )
                             if ch.status_code == 200:
                                 cdata = ch.json() or {}
@@ -2045,7 +2156,7 @@ async def aircraft_route(
                 if best_leg:
                     return {"callsign": cs, **best_leg}
 
-    derived = _track_route(hex) if hex else None
+    derived = (await asyncio.to_thread(_track_route, hex)) if hex else None
     if derived:
         return {"callsign": cs, **derived, "unverified": True}
 

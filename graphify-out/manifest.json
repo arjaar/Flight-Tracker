@@ -1,0 +1,44 @@
+{
+  "backend/app/main.py": {
+    "mtime": 1796042734.7427974,
+    "seen": 1796042756.8049548,
+    "ast_hash": "b621bc7e9cb885637394a4cf5c777da9",
+    "semantic_hash": ""
+  },
+  "backend/app/test_cache_helpers.py": {
+    "mtime": 1796042736.1597037,
+    "seen": 1796042756.8049579,
+    "ast_hash": "27ef5d2fe2051ef464d19eb00a5803ab",
+    "semantic_hash": ""
+  },
+  "compose.yaml": {
+    "mtime": 1796042348.2219098,
+    "seen": 1796042377.9388769,
+    "ast_hash": "6e651141c07f1cbb169951ea4b7c282e",
+    "semantic_hash": ""
+  },
+  "README.md": {
+    "mtime": 1796028671.715847,
+    "seen": 1796028757.42442,
+    "ast_hash": "7da197341aad58490065df7d462b4513",
+    "semantic_hash": ""
+  },
+  "backend/requirements.txt": {
+    "mtime": 1796027888.9223459,
+    "seen": 1796028757.424421,
+    "ast_hash": "5037703ec0da32a8ca37962c9913f382",
+    "semantic_hash": ""
+  },
+  "backend/static/index.html": {
+    "mtime": 1796042347.7280211,
+    "seen": 1796042377.93888,
+    "ast_hash": "31374f58a89c8e4afbb153df224f152d",
+    "semantic_hash": ""
+  },
+  "trmnl/Full.html": {
+    "mtime": 1796028651.4198613,
+    "seen": 1796028757.4244218,
+    "ast_hash": "6c1c9ea578bdb14f60b77f5677e832cd",
+    "semantic_hash": ""
+  }
+}
