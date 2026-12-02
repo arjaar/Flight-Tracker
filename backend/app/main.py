@@ -21,9 +21,21 @@ from types import SimpleNamespace
 from typing import Optional, List
 
 import httpx
-from fastapi import FastAPI, HTTPException, Query
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
+from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi.middleware.gzip import GZipMiddleware
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, ORJSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
+
+try:
+    import orjson
+
+    def _sse_dumps(obj) -> str:
+        return orjson.dumps(obj).decode("utf-8")
+except ImportError:
+    import json
+
+    def _sse_dumps(obj) -> str:
+        return json.dumps(obj, separators=(",", ":"))
 from pydantic import BaseModel, Field
 from PIL import Image, ImageDraw, ImageFont
 from sqlalchemy import (
@@ -60,6 +72,36 @@ PHOTO_DIR.mkdir(parents=True, exist_ok=True)
 
 # In-memory radar snapshots — collector writes, API reads (ponytail: no Redis)
 _CACHE_LOCK = Lock()
+_SSE_SUBS: set[asyncio.Queue] = set()
+_MAIN_LOOP: Optional[asyncio.AbstractEventLoop] = None
+_LIVE_HEX_CACHE: dict[str, tuple[float, dict]] = {}
+
+
+def _publish_sse(event: str, data: dict):
+    """Non-blocking, thread-safe push to all connected /api/stream clients."""
+    if not _SSE_SUBS or _MAIN_LOOP is None:
+        return
+    msg = (event, data)
+
+    def _push():
+        for q in list(_SSE_SUBS):
+            if q.full():
+                try:
+                    q.get_nowait()
+                except asyncio.QueueEmpty:
+                    pass
+            try:
+                q.put_nowait(msg)
+            except asyncio.QueueFull:
+                pass
+
+    try:
+        if asyncio.get_running_loop() is _MAIN_LOOP:
+            _push()
+        else:
+            _MAIN_LOOP.call_soon_threadsafe(_push)
+    except RuntimeError:
+        _MAIN_LOOP.call_soon_threadsafe(_push)
 _LOCAL_CACHE: dict[int, dict] = {}          # location_id -> snapshot
 _NEARBY_CACHE: dict[str, tuple[float, dict]] = {}  # key -> (monotonic_ts, snapshot)
 _WORLD_CACHE: Optional[tuple[float, dict]] = None
@@ -286,7 +328,6 @@ def save_rows(rows, location_id=None, favorites_only=False):
     if not rows:
         return
     stamp = now_utc()
-    # Deduplicate by hex within the same snapshot batch first
     cleaned: dict[str, tuple[dict, float, float]] = {}
     for raw in rows:
         a = normalize_aircraft(raw)
@@ -305,12 +346,12 @@ def save_rows(rows, location_id=None, favorites_only=False):
         return
 
     with Session() as db:
-        # 1 query for all matching Aircraft instead of N individual db.get() round-trips
         existing_map = {
             ac.hex: ac
             for ac in db.scalars(select(Aircraft).where(Aircraft.hex.in_(list(cleaned.keys())))).all()
         }
         obs_batch: list[dict] = []
+        alert_objs: list[AlertEvent] = []
 
         for hx, (a, lat, lon) in cleaned.items():
             existing = existing_map.get(hx)
@@ -359,13 +400,22 @@ def save_rows(rows, location_id=None, favorites_only=False):
                     AlertEvent.created_at >= stamp - timedelta(minutes=10),
                 ).limit(1))
                 if recent is None:
-                    db.add(AlertEvent(hex=hx, callsign=a["callsign"], message=message))
+                    al_row = AlertEvent(hex=hx, callsign=a["callsign"], message=message)
+                    db.add(al_row)
+                    alert_objs.append(al_row)
 
         try:
             db.flush()
             if obs_batch:
                 db.execute(insert(Observation), obs_batch)
             db.commit()
+            for al_row in alert_objs:
+                _publish_sse("alert", {
+                    "id": al_row.id,
+                    "hex": al_row.hex,
+                    "callsign": al_row.callsign,
+                    "message": al_row.message,
+                })
         except Exception as exc:
             db.rollback()
             print(f"Observation batch transaction failed: {exc}")
@@ -459,12 +509,20 @@ def _snapshot_from_rows(rows, lat: float, lon: float, radius_nm: float, name: st
     }
 
 def _put_nearby_cache(lat, lon, radius_nm, snap: dict):
+    key = _nearby_key(lat, lon, radius_nm)
     with _CACHE_LOCK:
-        _NEARBY_CACHE[_nearby_key(lat, lon, radius_nm)] = (time.monotonic(), snap)
+        _NEARBY_CACHE[key] = (time.monotonic(), snap)
         if len(_NEARBY_CACHE) > 64:
             oldest = sorted(_NEARBY_CACHE.items(), key=lambda kv: kv[1][0])[:32]
             for k, _ in oldest:
                 _NEARBY_CACHE.pop(k, None)
+    _publish_sse("nearby", {
+        "key": key,
+        "lat": lat,
+        "lon": lon,
+        "radius_nm": radius_nm,
+        "snapshot": snap,
+    })           
 
 def _get_nearby_cache(lat, lon, radius_nm) -> Optional[dict]:
     key = _nearby_key(lat, lon, radius_nm)
@@ -846,6 +904,7 @@ async def collector():
                     snap = _snapshot_from_rows(rows, loc.latitude, loc.longitude, r_eff, loc.name)
                     with _CACHE_LOCK:
                         _LOCAL_CACHE[loc.id] = snap
+                    _publish_sse("local", {"location_id": loc.id, "snapshot": snap})
                     if snap["count"] > 0:
                         _put_nearby_cache(loc.latitude, loc.longitude, r_eff, snap)
                     await asyncio.to_thread(save_rows, rows, loc.id)
@@ -874,6 +933,7 @@ async def collector():
                                 "source": "FreeFlight world snapshot",
                                 "updated_at": now_utc().isoformat(),
                             })
+                        _publish_sse("world", {"count": len(normalized)})
                     if favorites and world_rows:
                         filtered = [
                             r for r in world_rows
@@ -902,6 +962,8 @@ async def collector():
 # ──────────────────────────────────────────────────────────────────────────────
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    global _MAIN_LOOP
+    _MAIN_LOOP = asyncio.get_running_loop()
     Base.metadata.create_all(engine)
     with engine.begin() as conn:
         conn.execute(text("CREATE INDEX IF NOT EXISTS ix_obs_hex_time ON observations (hex, observed_at)"))
@@ -921,7 +983,13 @@ async def lifespan(app: FastAPI):
 
 _STATIC_DIR = Path(os.getenv("STATIC_DIR", "/app/static" if Path("/app/static").is_dir() else str(Path(__file__).resolve().parent.parent / "static")))
 
-app = FastAPI(title="Home Flight Radar", version="0.5.0", lifespan=lifespan)
+app = FastAPI(
+    title="Home Flight Radar",
+    version="0.5.0",
+    lifespan=lifespan,
+    default_response_class=ORJSONResponse,
+)
+app.add_middleware(GZipMiddleware, minimum_size=1000, compresslevel=5)
 app.mount("/static", StaticFiles(directory=str(_STATIC_DIR)), name="static")
 
 

@@ -498,14 +498,17 @@ button:hover,.btn:hover{border-color:var(--accent);background:#1a3348}
 // ═══════════════════════════════════════════════════════════════════════════
 // State
 // ═══════════════════════════════════════════════════════════════════════════
-const map = L.map('map',{zoomControl:true}).setView([20,0],2);
+const map = L.map('map',{zoomControl:true, preferCanvas:true}).setView([20,0],2);
 // OSM is free; CSS invert on .leaflet-tile-pane gives dark look (Carto CDN now wants API key)
 L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png',{
   maxZoom:19,
   attribution:'© OpenStreetMap'
 }).addTo(map);
 
-let markers    = L.layerGroup().addTo(map);
+const canvasRenderer = L.canvas({padding: 0.5, tolerance: 8});
+let markers     = L.layerGroup().addTo(map);
+let selLayer    = L.layerGroup().addTo(map);   // Dedicated 1-marker DOM layer for selected aircraft
+const markerByHex = new Map();                 // O(1) lookup by lowercase hex
 let circleLayer= L.layerGroup().addTo(map);
 let trailLayer = L.layerGroup().addTo(map);
 let airportLayer = L.layerGroup().addTo(map);
@@ -888,6 +891,76 @@ function markerIcon(a){
   });
 }
 
+// Pre-built Path2D silhouettes (centered at 0,0) for 60 FPS HTML5 Canvas rendering in dense views (>250 planes)
+const _CANVAS_PATHS = typeof Path2D !== 'undefined' ? {
+  heavy: new Path2D('M0 -10.5 L0.9 -4.8 L9.5 -1.8 L9.5 -0.6 L1.2 0.2 L0.7 3.5 L7.2 5.2 L7.2 6.2 L0.5 5.2 L0.5 9.2 L2.2 10.5 L-2.2 10.5 L-0.5 9.2 L-0.5 5.2 L-7.2 6.2 L-7.2 5.2 L-0.7 3.5 L-1.2 0.2 L-9.5 -0.6 L-9.5 -1.8 L-0.9 -4.8 Z'),
+  jet:   new Path2D('M0 -10.2 L1 -3.5 L8.5 -1 L8.5 0.2 L1.1 0.8 L0.6 7.2 L2.8 9.5 L-2.8 9.5 L-0.6 7.2 L-1.1 0.8 L-8.5 0.2 L-8.5 -1 L-1 -3.5 Z'),
+  light: new Path2D('M0 -10 L0.6 -3 L5.5 -0.8 L5.5 0.2 L0.6 -0.5 L0.4 6.5 L2.5 8.5 L-2.5 8.5 L-0.4 6.5 L-0.6 -0.5 L-5.5 0.2 L-5.5 -0.8 L-0.6 -3 Z'),
+} : null;
+
+const PlaneCanvasMarker = L.CircleMarker.extend({
+  _updatePath() {
+    if(!this._renderer || !this._renderer._ctx || !_CANVAS_PATHS){
+      return L.CircleMarker.prototype._updatePath.call(this);
+    }
+    if(this._empty()) return;
+    const ctx = this._renderer._ctx;
+    const p = this._point;
+    const a = this.options.ac;
+    const cat = planeCategory(a.aircraft_type);
+    const scale = cat === 'heavy' ? 1.15 : (cat === 'light' ? 0.78 : 0.95);
+    const rad = (Number(a.track || 0) * Math.PI) / 180;
+
+    ctx.save();
+    ctx.translate(p.x, p.y);
+    ctx.rotate(rad);
+    ctx.scale(scale, scale);
+    ctx.globalAlpha = a.on_ground ? 0.78 : 1.0;
+    ctx.fillStyle = V_COL[vState(a)];
+    ctx.fill(_CANVAS_PATHS[cat] || _CANVAS_PATHS.jet);
+    if(a.military){
+      ctx.strokeStyle = '#ff4fd8';
+      ctx.lineWidth = 1.6;
+      ctx.stroke(_CANVAS_PATHS[cat] || _CANVAS_PATHS.jet);
+    } else {
+      ctx.strokeStyle = 'rgba(0,0,0,0.65)';
+      ctx.lineWidth = 0.8;
+      ctx.stroke(_CANVAS_PATHS[cat] || _CANVAS_PATHS.jet);
+    }
+    ctx.restore();
+  }
+});
+
+let _canvasMode = false;
+
+function _bindPlaneInteractions(m, a){
+  m._acData = a;
+  m.on('click', () => selectAircraft(m._acData || a));
+  const tipHtml = (r) => hoverTipHtml(m._acData || a, r);
+  m.bindTooltip(tipHtml(_cachedRouteFor(a)), {direction:'top', offset:[0,-10], className:'fr-tip', opacity:1});
+  m.on('tooltipopen', () => {
+    const curA = m._acData || a;
+    const cs = (curA.callsign || '').trim().toUpperCase();
+    if(_cachedRouteFor(curA) || !cs) return;
+    getAircraftRoute(curA).then(r => {
+      if(m.isTooltipOpen()) m.setTooltipContent(tipHtml(r));
+    });
+  });
+}
+
+// Mount/update ONLY the 1 selected aircraft on its dedicated crisp SVG overlay (zero full-map rebuilds!)
+function _syncSelectedOverlay(){
+  selLayer.clearLayers();
+  selMarker = null;
+  if(!selected || selected.latitude == null || selected.longitude == null) return;
+  const m = L.marker([selected.latitude, selected.longitude], {
+    icon: markerIcon(selected),
+    zIndexOffset: 900,
+  }).addTo(selLayer);
+  _bindPlaneInteractions(m, selected);
+  selMarker = m;
+}
+
 (function renderLegend(){
   const plane = c => `<svg viewBox="0 0 24 24"><path fill="${c}" d="${planePath('jet')}"/></svg>`;
   document.getElementById('map-legend').innerHTML = [
@@ -933,8 +1006,6 @@ function hoverTipHtml(a, r){
 
 function draw(rows, isFilterPass=false){
   if(!isFilterPass) lastRows = rows;
-  markers.clearLayers();
-  selMarker = null;
   let valid = rows.filter(a => a.latitude!=null && a.longitude!=null);
   const codeQ = (document.getElementById('type-filter')?.value || '').trim().toUpperCase();
   if(codeQ){
@@ -947,27 +1018,72 @@ function draw(rows, isFilterPass=false){
   }
   if(document.getElementById('military').checked) valid = valid.filter(a=>a.military);
   if(document.getElementById('airborne').checked) valid = valid.filter(a=>!a.on_ground);
-  // Selected plane keeps its fresher live telemetry over a 30s-old radar row
-  if(selected){
-    const i = valid.findIndex(x => (x.hex||'').toLowerCase() === (selected.hex||'').toLowerCase());
+  const selHex = selected ? (selected.hex || '').toLowerCase() : null;
+  if(selHex){
+    const i = valid.findIndex(x => (x.hex||'').toLowerCase() === selHex);
     if(i >= 0) valid[i] = mergeLive(valid[i], selected);
   }
   current = valid;
 
-  valid.forEach(a=>{
-    const m = L.marker([a.latitude,a.longitude],{icon:markerIcon(a)}).addTo(markers);
-    if(selected && (a.hex||'').toLowerCase() === (selected.hex||'').toLowerCase()) selMarker = m;
-    m.on('click',()=>selectAircraft(a));
-    const tipHtml = (r) => hoverTipHtml(a, r);
-    const cs = (a.callsign||'').trim().toUpperCase();
-    m.bindTooltip(tipHtml(_cachedRouteFor(a)),{direction:'top',offset:[0,-10],className:'fr-tip',opacity:1});
-    m.on('tooltipopen', () => {
-      if(_cachedRouteFor(a) || !cs) return;
-      getAircraftRoute(a).then(r => {
-        if(m.isTooltipOpen()) m.setTooltipContent(tipHtml(r));
-      });
-    });
-  });
+  // High-density Global/Wide views (>250 aircraft) render onto a single 60 FPS HTML5 <canvas>;
+  // smaller local views (<=250 aircraft) diff existing DOM SVG markers in-place instead of tearing down.
+  const wantCanvas = valid.length > 250;
+  if(wantCanvas !== _canvasMode){
+    markers.clearLayers();
+    markerByHex.clear();
+    _canvasMode = wantCanvas;
+  }
+
+  if(wantCanvas){
+    markers.clearLayers();
+    markerByHex.clear();
+    for(const a of valid){
+      const hx = (a.hex || '').toLowerCase();
+      if(hx && hx === selHex) continue; // drawn on crisp SVG selLayer
+      const cat = planeCategory(a.aircraft_type);
+      const radPx = cat === 'heavy' ? 11 : (cat === 'light' ? 8 : 9);
+      const cm = new PlaneCanvasMarker([a.latitude, a.longitude], {
+        renderer: canvasRenderer,
+        radius: radPx,
+        ac: a,
+      }).addTo(markers);
+      _bindPlaneInteractions(cm, a);
+      if(hx) markerByHex.set(hx, cm);
+    }
+  } else {
+    const seen = new Set();
+    for(const a of valid){
+      const hx = (a.hex || '').toLowerCase();
+      if(!hx || hx === selHex) continue; // drawn on selLayer
+      seen.add(hx);
+      const existing = markerByHex.get(hx);
+      if(existing){
+        existing._acData = a;
+        existing.setLatLng([a.latitude, a.longitude]);
+        const el = existing.getElement();
+        const svg = el && el.querySelector('svg');
+        if(svg){
+          svg.style.transform = `rotate(${Number(a.track||0)}deg)`;
+          const path = svg.querySelector('path');
+          if(path) path.setAttribute('fill', V_COL[vState(a)]);
+        } else {
+          existing.setIcon(markerIcon(a));
+        }
+        if(existing.isTooltipOpen()) existing.setTooltipContent(hoverTipHtml(a, _cachedRouteFor(a)));
+      } else {
+        const m = L.marker([a.latitude, a.longitude], {icon: markerIcon(a)}).addTo(markers);
+        _bindPlaneInteractions(m, a);
+        markerByHex.set(hx, m);
+      }
+    }
+    for(const [hx, m] of markerByHex.entries()){
+      if(!seen.has(hx)){
+        markers.removeLayer(m);
+        markerByHex.delete(hx);
+      }
+    }
+  }
+  _syncSelectedOverlay();
 
 
   document.getElementById('count').textContent        = valid.length;
@@ -1019,13 +1135,47 @@ function haversineNm(lat1, lon1, lat2, lon2){
 // Live hex poll while card open — radar snapshot alone was 30s + cache-stale
 // ponytail: 2s HTTP poll (self-scheduling, no overlap). SSE/WebSocket if upstream ever beats ~2s.
 let selectedTimer = null, selMarker = null;
+
+function _applySelectedLive(live){
+  if(!selected || !live) return;
+  const hx = (selected.hex || '').toLowerCase();
+  if(live.hex && live.hex.toLowerCase() !== hx) return;
+  live.latitude = live.latitude ?? live.lat;
+  live.longitude = live.longitude ?? live.lon;
+  delete live.distance_nm;
+  selected = mergeLive(selected, live);
+  if(radarCenter && selected.latitude != null)
+    selected.distance_nm = Math.round(haversineNm(radarCenter.lat, radarCenter.lon, selected.latitude, selected.longitude)*10)/10;
+  patchSelectedStats(selected);
+  if(!_cachedRouteFor(selected) && selected.callsign){
+    getAircraftRoute(selected, true).then(r => {
+      if(!selected || (selected.hex || '').toLowerCase() !== hx) return;
+      const elR = document.getElementById('detail-route');
+      if(elR) elR.outerHTML = `<div id="detail-route">${routeStripHtml(r)}</div>`;
+    });
+  }
+  if(selMarker) selMarker.setTooltipContent(hoverTipHtml(selected, _cachedRouteFor(selected)));
+  const el = selMarker && selMarker.getElement();
+  if(el && selected.latitude != null){
+    selMarker.setLatLng([selected.latitude, selected.longitude]);
+    const svg = el.querySelector('svg');
+    if(svg){
+      svg.style.transform = `rotate(${Number(selected.track||0)}deg)`;
+      svg.querySelector('path').setAttribute('fill', V_COL[vState(selected)]);
+    }
+  } else if(selected.latitude != null){
+    _syncSelectedOverlay();
+  }
+}
+
 function startSelectedLive(){
   stopSelectedLive();
+  // Fallback 2s HTTP poll ONLY runs when SSE (/api/stream) is disconnected
   const tick = async () => {
-    await pollSelectedLive();
+    if(!_sseConnected) await pollSelectedLive();
     if(selected) selectedTimer = setTimeout(tick, 2000);
   };
-  selectedTimer = setTimeout(tick, 0);
+  selectedTimer = setTimeout(tick, 2000);
 }
 function stopSelectedLive(){
   if(selectedTimer){ clearTimeout(selectedTimer); selectedTimer = null; }
@@ -1035,52 +1185,44 @@ async function pollSelectedLive(){
   const hx = selected.hex;
   try{
     const live = await api(`/api/aircraft/${encodeURIComponent(hx)}/live`);
-    if(!selected || selected.hex !== hx) return;
-    live.latitude = live.latitude??live.lat;
-    live.longitude = live.longitude??live.lon;
-    delete live.distance_nm;  // live feed has no reference point; recompute below
-    selected = mergeLive(selected, live);
-    if(radarCenter && selected.latitude!=null)
-      selected.distance_nm = Math.round(haversineNm(radarCenter.lat, radarCenter.lon, selected.latitude, selected.longitude)*10)/10;
-    patchSelectedStats(selected);
-    // Re-evaluate route if aircraft turned around or crossed >60 NM into next sector
-    if(!_cachedRouteFor(selected) && selected.callsign){
-      getAircraftRoute(selected, true).then(r => {
-        if(!selected || selected.hex !== hx) return;
-        const elR = document.getElementById('detail-route');
-        if(elR) elR.outerHTML = `<div id="detail-route">${routeStripHtml(r)}</div>`;
-      });
-    }
-    // Keep hover tip in step with the card (was frozen at last radar poll)
-    if(selMarker) selMarker.setTooltipContent(hoverTipHtml(selected, _cachedRouteFor(selected)));
-    // Move only the selected marker (CSS glides it) — no full redraw, hover tips stay open
-    const el = selMarker && selMarker.getElement();
-    if(el && selected.latitude!=null){
-      selMarker.setLatLng([selected.latitude, selected.longitude]);
-      const svg = el.querySelector('svg');
-      if(svg){
-        svg.style.transform = `rotate(${Number(selected.track||0)}deg)`;
-        svg.querySelector('path').setAttribute('fill', V_COL[vState(selected)]);
-      }
-    } else if(selected.latitude!=null){
-      if(!lastRows.some(x => (x.hex||'').toLowerCase() === hx.toLowerCase()))
-        lastRows = [selected, ...lastRows];
-      draw(lastRows, true);
-    }
+    if(selected && selected.hex === hx) _applySelectedLive(live);
   }catch(_){ /* gone offline — keep last card values */ }
 }
 
 function applyFilters(){ draw(lastRows, true); }
 function selectByHex(h){ const a=current.find(x=>x.hex===h); if(a) selectAircraft(a); }
 
+function _restoreBaseMarker(a){
+  if(!a || a.latitude == null || a.longitude == null) return;
+  const hx = (a.hex || '').toLowerCase();
+  if(!hx || markerByHex.has(hx)) return;
+  if(_canvasMode){
+    const cat = planeCategory(a.aircraft_type);
+    const cm = new PlaneCanvasMarker([a.latitude, a.longitude], {
+      renderer: canvasRenderer,
+      radius: cat === 'heavy' ? 11 : (cat === 'light' ? 8 : 9),
+      ac: a,
+    }).addTo(markers);
+    _bindPlaneInteractions(cm, a);
+    markerByHex.set(hx, cm);
+  } else {
+    const m = L.marker([a.latitude, a.longitude], {icon: markerIcon(a)}).addTo(markers);
+    _bindPlaneInteractions(m, a);
+    markerByHex.set(hx, m);
+  }
+}
+
 function closeFlightCard(){
+  const prev = selected;
   stopSelectedLive();
   selected = null;
+  _syncSelectedOverlay();
+  if(prev) _restoreBaseMarker(prev);
   trailLayer.clearLayers();
   document.getElementById('flight-card').classList.add('hidden');
   document.getElementById('flight-card').innerHTML = '';
   document.getElementById('detail').innerHTML = '<span class="muted">Select a marker or list entry.</span>';
-  draw(current);
+  connectStream();
 }
 
 function flightCardHtml(a, route, photoMeta){
@@ -1139,16 +1281,21 @@ async function drawFlightTrail(hex, fit){
 }
 
 function selectAircraft(a){
+  const prev = selected;
   selected = a;
+  const newHx = (a.hex || '').toLowerCase();
+  if(prev && (prev.hex || '').toLowerCase() !== newHx) _restoreBaseMarker(prev);
+  if(newHx && markerByHex.has(newHx)){
+    markers.removeLayer(markerByHex.get(newHx));
+    markerByHex.delete(newHx);
+  }
+  _syncSelectedOverlay();
+
   showPanel('radar');
-  const cs = (a.callsign||'').trim().toUpperCase();
   const card = document.getElementById('flight-card');
   card.classList.remove('hidden');
   card.innerHTML = flightCardHtml(a, _cachedRouteFor(a), photoCache.get(a.hex));
   document.getElementById('detail').innerHTML = '<span class="muted">Card open on map ←</span>';
-
-  // Red selected icon
-  draw(current);
 
   getAircraftRoute(a, true).then(r => {
     if(!selected || selected.hex !== a.hex) return;
@@ -1167,6 +1314,7 @@ function selectAircraft(a){
   });
   drawFlightTrail(a.hex, false);
   startSelectedLive();
+  connectStream();
   if(a.latitude!=null) map.setView([a.latitude,a.longitude], Math.max(map.getZoom(), 8));
 }
 
@@ -1189,6 +1337,7 @@ function setMode(m){
   applyMode(m);
   saveState();
   refresh();
+  connectStream();
 }
 
 // Remember tab + airport across page reloads (localStorage, per browser)
@@ -1275,7 +1424,8 @@ async function refresh(){
     if(payload.center) radarCenter = payload.center;
     const rows = (payload.aircraft||[]).map(a=>({...a,latitude:a.latitude??a.lat,longitude:a.longitude??a.lon}));
     draw(rows);
-    setStatus(`Updated ${new Date().toLocaleTimeString()} · ${mode} radar · ${rows.length} aircraft`);
+    connectStream();
+    setStatus(`Updated ${new Date().toLocaleTimeString()} · ${mode} radar · ${rows.length} aircraft${_sseConnected ? ' · ● LIVE' : ''}`);
   }catch(e){
     if(e.name === 'AbortError') return;
     setStatus('Data unavailable: '+e.message);
@@ -1405,6 +1555,7 @@ async function fetchAirportRadar(quiet, _isRetry=false){
       if(quiet!==true) map.setView([lat,lon], zoomForRadiusNm(usedR));
     }
     saveState();
+    connectStream();
     const note = (Number(r) > usedR) ? ` (capped ${usedR} NM)` : '';
     const srcNote = payload.partial ? ' · loading full local traffic…' : '';
     setStatus(`${code} · ${rows.length} aircraft within ${usedR} NM${note}${srcNote} · ${new Date().toLocaleTimeString()}`);
@@ -1531,6 +1682,8 @@ async function deleteAirport(id){
 function viewAirport(code,nm,lat,lon){
   if(selected) closeFlightCard();
   markers.clearLayers();
+  selLayer.clearLayers();
+  markerByHex.clear();
   lastRows = [];
   current = [];
   document.getElementById('count').textContent = '…';
@@ -1690,6 +1843,102 @@ function showPanel(p){
 function setStatus(msg){ document.getElementById('status').textContent = msg; }
 
 // ═══════════════════════════════════════════════════════════════════════════
+// Server-Sent Events (/api/stream) — Step 7 Live Push Feed
+// ═══════════════════════════════════════════════════════════════════════════
+let _sse = null;
+let _sseConnected = false;
+let _sseCurrentUrl = '';
+let _sseTimer = null;
+
+function _buildStreamUrl(){
+  const p = new URLSearchParams({mode});
+  if(mode === 'airport'){
+    const code = document.getElementById('airport-code-input').value.trim().toUpperCase();
+    if(code) p.set('code', code);
+    p.set('radius_nm', document.getElementById('airport-radius').value || '50');
+  } else if(mode === 'me'){
+    if(myLat != null && myLon != null){
+      p.set('lat', myLat);
+      p.set('lon', myLon);
+    }
+    p.set('radius_nm', document.getElementById('me-radius').value || '50');
+  } else if(mode === 'local'){
+    const loc = locations.find(x => x.is_primary) || locations[0];
+    if(loc){
+      p.set('location_id', loc.id);
+      p.set('lat', loc.latitude);
+      p.set('lon', loc.longitude);
+      p.set('radius_nm', loc.radius_nm);
+    } else if(myLat != null && myLon != null){
+      p.set('lat', myLat);
+      p.set('lon', myLon);
+      p.set('radius_nm', '50');
+    }
+  }
+  if(selected && selected.hex) p.set('hex', selected.hex.toLowerCase());
+  return '/api/stream?' + p.toString();
+}
+
+function connectStream(){
+  if(typeof EventSource === 'undefined') return;
+  clearTimeout(_sseTimer);
+  _sseTimer = setTimeout(() => {
+    const url = _buildStreamUrl();
+    if(_sse && _sse.readyState !== EventSource.CLOSED && _sseCurrentUrl === url) return;
+    if(_sse){ _sse.close(); _sse = null; }
+    _sseConnected = false;
+    _sseCurrentUrl = url;
+
+    const es = new EventSource(url);
+    _sse = es;
+
+    es.onopen = () => {
+      _sseConnected = true;
+    };
+    es.onerror = () => {
+      _sseConnected = false;
+    };
+
+    // Full local / airport / nearby snapshot pushed directly over SSE
+    es.addEventListener('radar', e => {
+      try{
+        const payload = JSON.parse(e.data);
+        clearTimeout(_apRetryTimer);
+        if(payload.center) radarCenter = payload.center;
+        const rows = (payload.aircraft || []).map(a => ({...a, latitude: a.latitude ?? a.lat, longitude: a.longitude ?? a.lon}));
+        draw(rows);
+        const label = payload.airport || mode;
+        setStatus(`● LIVE · ${label} · ${rows.length} aircraft · ${new Date().toLocaleTimeString()}`);
+      }catch(_){}
+    });
+
+    // Lightweight signal for huge snapshots (e.g. 3,000-plane Global view) so browser pulls GZipped payload
+    es.addEventListener('radar_refresh', () => {
+      refresh();
+    });
+
+    // 2s live telemetry push for currently open flight card (replaces /api/aircraft/{hex}/live polling)
+    es.addEventListener('selected', e => {
+      try{
+        _applySelectedLive(JSON.parse(e.data));
+      }catch(_){}
+    });
+
+    // Instant emergency squawk push (7500 / 7600 / 7700)
+    es.addEventListener('alert', e => {
+      try{
+        const al = JSON.parse(e.data);
+        if(al.id) alertSeen = Math.max(alertSeen, al.id);
+        if('Notification' in window && Notification.permission === 'granted'){
+          new Notification('✈ Flight Radar Alert', {body: al.message + ' · ' + (al.callsign || al.hex)});
+        }
+        if(!document.getElementById('panel-alerts').classList.contains('hidden')) loadAlerts();
+      }catch(_){}
+    });
+  }, 120);
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
 // Boot
 // ═══════════════════════════════════════════════════════════════════════════
 async function init(){
@@ -1700,8 +1949,10 @@ async function init(){
     refresh(),
     loadAlerts(),
   ]);
-  setInterval(refresh, 30000);
-  setInterval(pollAlerts, 15000);
+  connectStream();
+  // Automatic HTTP fallback timers — idle whenever _sseConnected is true
+  setInterval(() => { if(!_sseConnected) refresh(); }, 30000);
+  setInterval(() => { if(!_sseConnected) pollAlerts(); }, 15000);
 }
 init();
 </script>
