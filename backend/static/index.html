@@ -1353,6 +1353,10 @@ function applyMode(m){
 }
 function setMode(m){
   applyMode(m);
+  if(m === 'world'){
+    _wasViewportMode = false;
+    map.setView([20, 0], 2, {animate: false});
+  }
   saveState();
   refresh();
   connectStream();

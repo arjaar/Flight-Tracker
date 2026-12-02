@@ -1085,29 +1085,39 @@ async def _fetch_fr24_box(north: float, south: float, west: float, east: float, 
                 "stats": "0",
             },
             headers=_FR24_HEADERS,
-            timeout=2.8,
+            timeout=4.5,
         )
         if resp.status_code != 200:
+            print(f"FR24 box HTTP {resp.status_code}")
             return []
         data = resp.json() or {}
-    except (httpx.HTTPError, ValueError):
+    except (httpx.HTTPError, ValueError) as exc:
+        print(f"FR24 box failed: {exc}")
         return []
 
     out: list[dict] = []
     for k, v in data.items():
-        if not isinstance(v, list) or len(v) < 17:
+        if not isinstance(v, list) or len(v) < 6:
             continue
-        hx = str(v[0] or "").strip().lower()
         lat_f = finite_number(v[1])
         lon_f = finite_number(v[2])
-        if not hx or lat_f is None or lon_f is None:
+        if lat_f is None or lon_f is None:
             continue
+        hx = str(v[0] or "").strip().lower()
+        if not hx or hx == "000000":
+            hx = f"fr24-{str(k).strip().lower()}"[:16]
+        trk_f = finite_number(v[3])
         alt_f = finite_number(v[4])
         spd_f = finite_number(v[5])
-        trk_f = finite_number(v[3])
-        vrate_f = finite_number(v[15])
-        on_gnd = bool(v[14]) or (alt_f is not None and alt_f <= 50 and (spd_f or 0) < 40)
-        cs = str(v[16] or v[13] or "").strip().upper() or None
+        sqk = str(v[6]).strip() if len(v) > 6 and v[6] else None
+        atype = str(v[8]).strip().upper() if len(v) > 8 and v[8] else None
+        reg = str(v[9]).strip().upper() if len(v) > 9 and v[9] else None
+        flt = v[13] if len(v) > 13 else None
+        gnd_flag = bool(v[14]) if len(v) > 14 else False
+        vrate_f = finite_number(v[15]) if len(v) > 15 else None
+        cs_raw = (v[16] if len(v) > 16 and v[16] else flt) or ""
+        cs = str(cs_raw).strip().upper() or None
+        on_gnd = gnd_flag or (alt_f is not None and alt_f <= 50 and (spd_f or 0) < 40)
         raw = {
             "hex": hx,
             "lat": lat_f,
@@ -1116,10 +1126,10 @@ async def _fetch_fr24_box(north: float, south: float, west: float, east: float, 
             "gs": spd_f,
             "track": trk_f,
             "baro_rate": vrate_f,
-            "squawk": str(v[6]).strip() if v[6] else None,
+            "squawk": sqk,
             "flight": cs,
-            "r": str(v[9]).strip().upper() if v[9] else None,
-            "t": str(v[8]).strip().upper() if v[8] else None,
+            "r": reg,
+            "t": atype,
             "on_ground": on_gnd,
             "seen_pos_s": 5.0,
         }
@@ -1374,7 +1384,7 @@ _FR24_HEADERS = {
 
 
 async def _fetch_fr24_bounds(lat: float, lon: float, r_nm: float) -> list[dict]:
-    """Fetch live aircraft from Flightradar24 zone feed (includes MLAT + satellite + dense regional coverage)."""
+    """Fetch live aircraft from Flightradar24 zone feed (keeps satellite/MLAT/estimated flights with empty ICAO hex)."""
     dlat = r_nm / 60.0
     dlon = r_nm / (60.0 * max(math.cos(math.radians(lat)), 0.15))
     north = min(90.0, lat + dlat)
@@ -1401,31 +1411,41 @@ async def _fetch_fr24_bounds(lat: float, lon: float, r_nm: float) -> list[dict]:
                 "stats": "0",
             },
             headers=_FR24_HEADERS,
-            timeout=2.8,
+            timeout=4.5,
         )
         if resp.status_code != 200:
+            print(f"FR24 bounds HTTP {resp.status_code}")
             return []
         data = resp.json() or {}
-    except (httpx.HTTPError, ValueError):
+    except (httpx.HTTPError, ValueError) as exc:
+        print(f"FR24 bounds failed: {exc}")
         return []
 
     out: list[dict] = []
     for k, v in data.items():
-        if not isinstance(v, list) or len(v) < 17:
+        if not isinstance(v, list) or len(v) < 6:
             continue
-        hx = str(v[0] or "").strip().lower()
         lat_f = finite_number(v[1])
         lon_f = finite_number(v[2])
-        if not hx or lat_f is None or lon_f is None:
+        if lat_f is None or lon_f is None:
             continue
         if haversine_nm(lat, lon, lat_f, lon_f) > r_nm:
             continue
+        hx = str(v[0] or "").strip().lower()
+        if not hx or hx == "000000":
+            hx = f"fr24-{str(k).strip().lower()}"[:16]
+        trk_f = finite_number(v[3])
         alt_f = finite_number(v[4])
         spd_f = finite_number(v[5])
-        trk_f = finite_number(v[3])
-        vrate_f = finite_number(v[15])
-        on_gnd = bool(v[14]) or (alt_f is not None and alt_f <= 50 and (spd_f or 0) < 40)
-        cs = str(v[16] or v[13] or "").strip().upper() or None
+        sqk = str(v[6]).strip() if len(v) > 6 and v[6] else None
+        atype = str(v[8]).strip().upper() if len(v) > 8 and v[8] else None
+        reg = str(v[9]).strip().upper() if len(v) > 9 and v[9] else None
+        flt = v[13] if len(v) > 13 else None
+        gnd_flag = bool(v[14]) if len(v) > 14 else False
+        vrate_f = finite_number(v[15]) if len(v) > 15 else None
+        cs_raw = (v[16] if len(v) > 16 and v[16] else flt) or ""
+        cs = str(cs_raw).strip().upper() or None
+        on_gnd = gnd_flag or (alt_f is not None and alt_f <= 50 and (spd_f or 0) < 40)
         out.append({
             "hex": hx,
             "lat": lat_f,
@@ -1434,10 +1454,10 @@ async def _fetch_fr24_bounds(lat: float, lon: float, r_nm: float) -> list[dict]:
             "gs": spd_f,
             "track": trk_f,
             "baro_rate": vrate_f,
-            "squawk": str(v[6]).strip() if v[6] else None,
+            "squawk": sqk,
             "flight": cs,
-            "r": str(v[9]).strip().upper() if v[9] else None,
-            "t": str(v[8]).strip().upper() if v[8] else None,
+            "r": reg,
+            "t": atype,
             "on_ground": on_gnd,
             "seen_pos_s": 5.0,
         })
