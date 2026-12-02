@@ -324,10 +324,17 @@ def rows_from_payload(payload):
             return payload[key]
     return []
 
+_LAST_OBS_LOCK = Lock()
+_LAST_OBS_POS: dict[str, tuple[float, float, bool, float]] = {}  # hex -> (lat, lon, on_ground, mono_ts)
+_GND_DEDUP_NM = 0.03          # ~55 meters
+_GND_HEARTBEAT_S = 600.0      # still write 1 row every 10 min while parked
+
+
 def save_rows(rows, location_id=None, favorites_only=False):
     if not rows:
         return
     stamp = now_utc()
+    now_m = time.monotonic()
     cleaned: dict[str, tuple[dict, float, float]] = {}
     for raw in rows:
         a = normalize_aircraft(raw)
@@ -345,12 +352,16 @@ def save_rows(rows, location_id=None, favorites_only=False):
     if not cleaned:
         return
 
+    with _LAST_OBS_LOCK:
+        last_pos_snap = {hx: _LAST_OBS_POS.get(hx) for hx in cleaned}
+
     with Session() as db:
         existing_map = {
             ac.hex: ac
             for ac in db.scalars(select(Aircraft).where(Aircraft.hex.in_(list(cleaned.keys())))).all()
         }
         obs_batch: list[dict] = []
+        pos_updates: dict[str, tuple[float, float, bool, float]] = {}
         alert_objs: list[AlertEvent] = []
 
         for hx, (a, lat, lon) in cleaned.items():
@@ -379,20 +390,34 @@ def save_rows(rows, location_id=None, favorites_only=False):
                 if favorites_only and not existing.favorite:
                     continue
 
-            obs_batch.append({
-                "hex": hx,
-                "location_id": location_id,
-                "observed_at": stamp,
-                "latitude": lat,
-                "longitude": lon,
-                "altitude_ft": float(a["altitude_ft"]) if a["altitude_ft"] is not None else None,
-                "ground_speed_kt": float(a["ground_speed_kt"]) if a["ground_speed_kt"] is not None else None,
-                "track": float(a["track"]) if a["track"] is not None else None,
-                "squawk": str(a["squawk"]) if a["squawk"] is not None else None,
-                "on_ground": bool(a["on_ground"]),
-            })
+            on_gnd = bool(a["on_ground"])
+            is_emergency = a["squawk"] in ("7500", "7600", "7700")
+            prev = last_pos_snap.get(hx)
 
-            if a["squawk"] in ("7500", "7600", "7700"):
+            skip_obs = False
+            if on_gnd and not is_emergency and prev is not None:
+                p_lat, p_lon, p_gnd, p_ts = prev
+                if p_gnd and (now_m - p_ts) < _GND_HEARTBEAT_S:
+                    if abs(lat - p_lat) < 0.001 and abs(lon - p_lon) < 0.001:
+                        if haversine_nm(p_lat, p_lon, lat, lon) < _GND_DEDUP_NM:
+                            skip_obs = True
+
+            if not skip_obs:
+                obs_batch.append({
+                    "hex": hx,
+                    "location_id": location_id,
+                    "observed_at": stamp,
+                    "latitude": lat,
+                    "longitude": lon,
+                    "altitude_ft": float(a["altitude_ft"]) if a["altitude_ft"] is not None else None,
+                    "ground_speed_kt": float(a["ground_speed_kt"]) if a["ground_speed_kt"] is not None else None,
+                    "track": float(a["track"]) if a["track"] is not None else None,
+                    "squawk": str(a["squawk"]) if a["squawk"] is not None else None,
+                    "on_ground": on_gnd,
+                })
+                pos_updates[hx] = (lat, lon, on_gnd, now_m)
+
+            if is_emergency:
                 message = f"Emergency squawk {a['squawk']}"
                 recent = db.scalar(select(AlertEvent.id).where(
                     AlertEvent.hex == hx,
@@ -409,6 +434,14 @@ def save_rows(rows, location_id=None, favorites_only=False):
             if obs_batch:
                 db.execute(insert(Observation), obs_batch)
             db.commit()
+            if pos_updates:
+                with _LAST_OBS_LOCK:
+                    _LAST_OBS_POS.update(pos_updates)
+                    if len(_LAST_OBS_POS) > 10000:
+                        cutoff = now_m - 1800.0
+                        stale = [k for k, v in _LAST_OBS_POS.items() if v[3] < cutoff]
+                        for k in stale:
+                            _LAST_OBS_POS.pop(k, None)
             for al_row in alert_objs:
                 _publish_sse("alert", {
                     "id": al_row.id,
@@ -1067,26 +1100,12 @@ async def _fetch_fr24_box(north: float, south: float, west: float, east: float, 
         return []
     bounds = f"{n:.3f},{s:.3f},{w:.3f},{e:.3f}"
     try:
-        resp = await app.state.http.get(
-            "https://data-cloud.flightradar24.com/zones/fcgi/feed.js",
-            params={
-                "bounds": bounds,
-                "faa": "1",
-                "satellite": "1",
-                "mlat": "1",
-                "flarm": "1",
-                "adsb": "1",
-                "gnd": "1",
-                "air": "1",
-                "vehicles": "0",
-                "estimated": "1",
-                "maxage": "14400",
-                "gliders": "1",
-                "stats": "0",
-            },
-            headers=_FR24_HEADERS,
-            timeout=4.5,
+        url = (
+            f"https://data-cloud.flightradar24.com/zones/fcgi/feed.js"
+            f"?bounds={bounds}&faa=1&satellite=1&mlat=1&flarm=1&adsb=1"
+            f"&gnd=1&air=1&vehicles=0&estimated=1&maxage=14400&gliders=1&stats=0"
         )
+        resp = await app.state.http.get(url, headers=_FR24_HEADERS, timeout=4.5)
         if resp.status_code != 200:
             print(f"FR24 box HTTP {resp.status_code}")
             return []
@@ -1393,26 +1412,12 @@ async def _fetch_fr24_bounds(lat: float, lon: float, r_nm: float) -> list[dict]:
     east = min(180.0, lon + dlon)
     bounds = f"{north:.3f},{south:.3f},{west:.3f},{east:.3f}"
     try:
-        resp = await app.state.http.get(
-            "https://data-cloud.flightradar24.com/zones/fcgi/feed.js",
-            params={
-                "bounds": bounds,
-                "faa": "1",
-                "satellite": "1",
-                "mlat": "1",
-                "flarm": "1",
-                "adsb": "1",
-                "gnd": "1",
-                "air": "1",
-                "vehicles": "0",
-                "estimated": "1",
-                "maxage": "14400",
-                "gliders": "1",
-                "stats": "0",
-            },
-            headers=_FR24_HEADERS,
-            timeout=4.5,
+        url = (
+            f"https://data-cloud.flightradar24.com/zones/fcgi/feed.js"
+            f"?bounds={bounds}&faa=1&satellite=1&mlat=1&flarm=1&adsb=1"
+            f"&gnd=1&air=1&vehicles=0&estimated=1&maxage=14400&gliders=1&stats=0"
         )
+        resp = await app.state.http.get(url, headers=_FR24_HEADERS, timeout=4.5)
         if resp.status_code != 200:
             print(f"FR24 bounds HTTP {resp.status_code}")
             return []
@@ -1533,87 +1538,6 @@ async def _fetch_nearby_merged(lat: float, lon: float, r: float, background: boo
     # then live ADS-B feeds (airplanes.live, adsb.lol, FreeFlight) enrich fresher telemetry on top.
     by_hex: dict[str, dict] = {}
     for raw in fr24_rows + lol_rows + al_rows + ff_rows:
-        hx = str(raw.get("hex") or raw.get("icao24") or "").strip().lower()
-        if not hx:
-            continue
-        prev = by_hex.get(hx)
-        if not prev:
-            by_hex[hx] = raw
-        else:
-            prev_age = prev.get("seen_pos_s", prev.get("seen_pos")) or 999
-            curr_age = raw.get("seen_pos_s", raw.get("seen_pos")) or 999
-            newer, older = (raw, prev) if curr_age <= prev_age else (prev, raw)
-            merged = dict(older)
-            merged.update({k: v for k, v in newer.items() if v is not None})
-            by_hex[hx] = merged
-    return list(by_hex.values())
-
-
-async def _fetch_nearby_merged(lat: float, lon: float, r: float, background: bool = False) -> list[dict]:
-    """Merge airplanes.live + adsb.lol backup + hedged FreeFlight with zero 429 empty drops."""
-    global _AL_LAST_TS
-    dist = int(min(r, 250))
-
-    async def _ff():
-        if time.monotonic() < _FF_OPEN_UNTIL:
-            return []
-        async with _FF_SEM:
-            res = rows_from_payload(
-                await fetch_json(app.state.http, "/v1/flights/nearby", {"lat": lat, "lon": lon, "radius_nm": r}, timeout=2.2)
-            )
-            await asyncio.sleep(0.25)
-            return res
-
-    async def _al():
-        global _AL_LAST_TS
-        # Pace background collector calls so they never burn user-click rate limit on airplanes.live
-        if background:
-            async with _AL_LOCK:
-                wait = 1.15 - (time.monotonic() - _AL_LAST_TS)
-                if wait > 0:
-                    await asyncio.sleep(wait)
-                _AL_LAST_TS = time.monotonic()
-        try:
-            resp = await app.state.http.get(
-                f"https://api.airplanes.live/v2/point/{lat:.4f}/{lon:.4f}/{dist}",
-                timeout=2.5,
-            )
-            _AL_LAST_TS = time.monotonic()
-            if resp.status_code == 200:
-                rows = rows_from_payload(resp.json())
-                if rows:
-                    return rows
-        except (httpx.HTTPError, ValueError):
-            pass
-
-        # Instant backup if airplanes.live returned 429 (rapid COK -> BOM switch) or timed out
-        try:
-            b = await app.state.http.get(
-                f"https://api.adsb.lol/v2/point/{lat:.4f}/{lon:.4f}/{dist}",
-                timeout=2.5,
-            )
-            if b.status_code == 200:
-                return rows_from_payload(b.json())
-        except (httpx.HTTPError, ValueError):
-            pass
-        return []
-
-    ff_task = asyncio.create_task(_ff())
-    al_rows = await _al()
-
-    if ff_task.done():
-        ff_rows = ff_task.result()
-    elif al_rows:
-        try:
-            ff_rows = await asyncio.wait_for(ff_task, timeout=0.6)
-        except asyncio.TimeoutError:
-            ff_task.cancel()
-            ff_rows = []
-    else:
-        ff_rows = await ff_task
-
-    by_hex: dict[str, dict] = {}
-    for raw in al_rows + ff_rows:
         hx = str(raw.get("hex") or raw.get("icao24") or "").strip().lower()
         if not hx:
             continue
