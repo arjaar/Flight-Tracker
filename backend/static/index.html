@@ -219,9 +219,9 @@ button:hover,.btn:hover{border-color:var(--accent);background:#1a3348}
   0%{box-shadow:0 0 0 0 rgba(29,111,255,.6),0 0 22px 6px rgba(29,111,255,.85)}
   100%{box-shadow:0 0 0 22px rgba(29,111,255,0),0 0 22px 6px rgba(29,111,255,.85)}
 }
-.plane-div-icon.live{transition:transform 1s linear}
-.leaflet-zoom-anim .plane-div-icon.live{transition:transform .25s cubic-bezier(0,0,.25,1)}
-.plane-div-icon.live svg{transition:transform 1s linear}
+.plane-div-icon{transition:transform 1s linear}
+.leaflet-zoom-anim .plane-div-icon{transition:transform .25s cubic-bezier(0,0,.25,1)}
+.plane-div-icon svg{transition:transform 1s linear}
 .plane-mark.gnd{opacity:.8}
 .plane-mark.mil{filter:drop-shadow(0 0 3px #ff4fd8) drop-shadow(0 1px 2px rgba(0,0,0,.9))}
 .plane-mark.sel{filter:drop-shadow(0 0 6px #fff) drop-shadow(0 1px 2px rgba(0,0,0,.9))}
@@ -309,7 +309,7 @@ button:hover,.btn:hover{border-color:var(--accent);background:#1a3348}
           <label style="white-space:nowrap">Radius</label>
           <input type="range" id="me-radius" min="10" max="500" step="10" value="50"
                  oninput="document.getElementById('me-radius-val').textContent=this.value+' NM'"
-                 onchange="refresh()">
+                 onchange="lastCenteredMode='';refresh()">
           <span class="radius-val" id="me-radius-val">50 NM</span>
         </div>
         <div class="row" style="margin-top:4px">
@@ -333,7 +333,8 @@ button:hover,.btn:hover{border-color:var(--accent);background:#1a3348}
         <div class="radius-row">
           <label style="white-space:nowrap">Radius</label>
           <input type="range" id="airport-radius" min="10" max="500" step="10" value="50"
-                 oninput="document.getElementById('airport-radius-val').textContent=this.value+' NM'">
+                 oninput="document.getElementById('airport-radius-val').textContent=this.value+' NM'"
+                 onchange="fetchAirportRadar()">
           <span class="radius-val" id="airport-radius-val">50 NM</span>
         </div>
         <button onclick="fetchAirportRadar()" style="width:100%;margin-top:4px">🛬 Fetch aircraft</button>
@@ -971,11 +972,15 @@ function _syncSelectedOverlay(){
     + `<div class="lg"><span style="width:16px;height:16px;border-radius:50%;box-shadow:0 0 5px #fff;display:inline-block"></span>Selected (white glow)</div>`;
 })();
 
-function drawCircle(lat,lon,nm,color='#56c2e8'){
+function drawCircle(lat,lon,nm,color='#56c2e8',fit=false){
   circleLayer.clearLayers();
-  if(lat==null||lon==null) return;
+  if(lat==null||lon==null) return null;
   const km = nm * 1.852;
-  L.circle([lat,lon],{radius:km*1000,color,weight:1,fillOpacity:0.04}).addTo(circleLayer);
+  const c = L.circle([lat,lon],{radius:km*1000,color,weight:1,fillOpacity:0.04}).addTo(circleLayer);
+  if(fit){
+    map.fitBounds(c.getBounds(), {padding:[24,24], maxZoom:11});
+  }
+  return c;
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -1004,8 +1009,20 @@ function hoverTipHtml(a, r){
   <div class="fr-sub" style="margin-top:4px">Click for full card</div>`;
 }
 
+function _stampDR(a, nowMs){
+  if(a && a.latitude != null && a.longitude != null){
+    a._drLat = a.latitude;
+    a._drLon = a.longitude;
+    a._drTs  = nowMs;
+  }
+}
+
 function draw(rows, isFilterPass=false){
-  if(!isFilterPass) lastRows = rows;
+  if(!isFilterPass){
+    const nowMs = performance.now();
+    for(const a of rows) _stampDR(a, nowMs);
+    lastRows = rows;
+  }
   let valid = rows.filter(a => a.latitude!=null && a.longitude!=null);
   const codeQ = (document.getElementById('type-filter')?.value || '').trim().toUpperCase();
   if(codeQ){
@@ -1144,6 +1161,7 @@ function _applySelectedLive(live){
   live.longitude = live.longitude ?? live.lon;
   delete live.distance_nm;
   selected = mergeLive(selected, live);
+  _stampDR(selected, performance.now());
   if(radarCenter && selected.latitude != null)
     selected.distance_nm = Math.round(haversineNm(radarCenter.lat, radarCenter.lon, selected.latitude, selected.longitude)*10)/10;
   patchSelectedStats(selected);
@@ -1386,8 +1404,19 @@ async function refresh(){
   try{
     let payload;
     if(mode==='world'){
-      payload = await api('/api/radar/world?limit=3000', {signal: sig});
       circleLayer.clearLayers();
+      if(map.getZoom() >= 6){
+        const b = map.getBounds().pad(0.1);
+        const n = Math.min(90,  b.getNorth()).toFixed(3);
+        const s = Math.max(-90, b.getSouth()).toFixed(3);
+        const w = Math.max(-180, Math.min(180, b.getWest())).toFixed(3);
+        const e = Math.max(-180, Math.min(180, b.getEast())).toFixed(3);
+        _wasViewportMode = true;
+        payload = await api(`/api/radar/bounds?north=${n}&south=${s}&west=${w}&east=${e}&limit=1500`, {signal: sig});
+      } else {
+        _wasViewportMode = false;
+        payload = await api('/api/radar/world?limit=3000', {signal: sig});
+      }
     } else if(mode==='local'){
       if(!locations.length) await loadLocations();
       const loc = locations.find(x=>x.is_primary)||locations[0];
@@ -1410,8 +1439,10 @@ async function refresh(){
     } else if(mode==='me'){
       if(myLat==null){ await fetchMyLocation(); return; }
       const r = document.getElementById('me-radius').value;
+      const fitMe = lastCenteredMode !== 'me';
+      lastCenteredMode = 'me';
       payload = await api(`/api/radar/nearby-me?lat=${myLat}&lon=${myLon}&radius_nm=${r}`);
-      drawCircle(myLat, myLon, Number(r), '#56e888');
+      drawCircle(myLat, myLon, Number(r), '#56e888', fitMe);
     } else if(mode==='airport'){
       // first load of the tab centers on the airport; later polls are quiet (no re-center)
       if(document.getElementById('airport-code-input').value.trim()){
@@ -1425,7 +1456,8 @@ async function refresh(){
     const rows = (payload.aircraft||[]).map(a=>({...a,latitude:a.latitude??a.lat,longitude:a.longitude??a.lon}));
     draw(rows);
     connectStream();
-    setStatus(`Updated ${new Date().toLocaleTimeString()} · ${mode} radar · ${rows.length} aircraft${_sseConnected ? ' · ● LIVE' : ''}`);
+    const modeLbl = (mode === 'world' && payload.source === 'fr24_viewport') ? 'viewport' : mode;
+    setStatus(`Updated ${new Date().toLocaleTimeString()} · ${modeLbl} radar · ${rows.length} aircraft${_sseConnected ? ' · ● LIVE' : ''}`);
   }catch(e){
     if(e.name === 'AbortError') return;
     setStatus('Data unavailable: '+e.message);
@@ -1550,9 +1582,8 @@ async function fetchAirportRadar(quiet, _isRetry=false){
     draw(rows);
     if(payload.center){
       const {lat,lon} = payload.center;
-      drawCircle(lat, lon, usedR, '#e8c956');
+      drawCircle(lat, lon, usedR, '#e8c956', quiet !== true);
       drawAirportMarker(lat, lon, code);
-      if(quiet!==true) map.setView([lat,lon], zoomForRadiusNm(usedR));
     }
     saveState();
     connectStream();
@@ -1593,8 +1624,8 @@ async function loadLocations(){
 }
 
 function setLocalMode(lat,lon,nm){
-  map.setView([lat,lon],9);
-  drawCircle(lat,lon,nm);
+  showPanel('radar');
+  drawCircle(lat, lon, nm, '#56c2e8', true);
 }
 
 async function addLocation(){
@@ -1681,12 +1712,14 @@ async function deleteAirport(id){
 
 function viewAirport(code,nm,lat,lon){
   if(selected) closeFlightCard();
+  showPanel('radar');
   markers.clearLayers();
   selLayer.clearLayers();
   markerByHex.clear();
   lastRows = [];
   current = [];
   document.getElementById('count').textContent = '…';
+  document.getElementById('aircraft').innerHTML = '<div class="muted">Loading aircraft…</div>';
   document.getElementById('airport-code-input').value=code;
   document.getElementById('airport-radius').value=nm;
   document.getElementById('airport-radius-val').textContent=nm+' NM';
@@ -1697,9 +1730,8 @@ function viewAirport(code,nm,lat,lon){
   if(hasCoords){
     const effR = Math.min(Number(nm)||50, 250);
     radarCenter = {lat, lon};
-    drawCircle(lat, lon, effR, '#e8c956');
+    drawCircle(lat, lon, effR, '#e8c956', true);
     drawAirportMarker(lat, lon, code);
-    map.setView([lat, lon], zoomForRadiusNm(effR));
   }
   fetchAirportRadar(hasCoords);
 }
@@ -1939,6 +1971,103 @@ function connectStream(){
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
+// Client-Side Dead-Reckoning Glider (Point 1 of 5) — 0 extra network load
+// ═══════════════════════════════════════════════════════════════════════════
+let _mapBusy = false;
+let _vpTimer = null;
+let _wasViewportMode = false;
+map.on('zoomstart movestart', () => {
+  _mapBusy = true;
+  clearTimeout(_vpTimer);
+});
+map.on('zoomend moveend', () => {
+  _mapBusy = false;
+  if(mode !== 'world') return;
+  clearTimeout(_vpTimer);
+  const z = map.getZoom();
+  if(z >= 6){
+    _vpTimer = setTimeout(() => {
+      if(mode === 'world' && map.getZoom() >= 6) refresh();
+    }, 450);
+  } else if(_wasViewportMode){
+    _vpTimer = setTimeout(() => {
+      if(mode === 'world' && map.getZoom() < 6) refresh();
+    }, 250);
+  }
+});
+
+function _extrapolatePos(a, nowMs){
+  if(!a || a.on_ground) return null;
+  const spd = Number(a.ground_speed_kt);
+  const trk = Number(a.track);
+  if(!Number.isFinite(spd) || spd < 35 || !Number.isFinite(trk)) return null;
+  const baseLat = a._drLat ?? a.latitude;
+  const baseLon = a._drLon ?? a.longitude;
+  const baseTs  = a._drTs;
+  if(baseLat == null || baseLon == null || !baseTs) return null;
+  const dtSec = (nowMs - baseTs) / 1000;
+  if(dtSec <= 0.2 || dtSec > 45) return null;
+
+  const distNm = (spd / 3600) * dtSec;
+  const rad = (trk * Math.PI) / 180;
+  const dLat = (distNm * Math.cos(rad)) / 60;
+  const cosLat = Math.max(Math.cos((baseLat * Math.PI) / 180), 0.1);
+  const dLon = (distNm * Math.sin(rad)) / (60 * cosLat);
+
+  let lat = Math.max(-89.9, Math.min(89.9, baseLat + dLat));
+  let lon = baseLon + dLon;
+  if(lon > 180) lon -= 360;
+  else if(lon < -180) lon += 360;
+  return [lat, lon];
+}
+
+function _glideTick(){
+  if(document.hidden || _mapBusy) return;
+  const nowMs = performance.now();
+
+  // 1. Glide selected aircraft smoothly between 2s SSE ticks
+  if(selected && selMarker){
+    const pos = _extrapolatePos(selected, nowMs);
+    if(pos){
+      selected.latitude = pos[0];
+      selected.longitude = pos[1];
+      selMarker.setLatLng(pos);
+    }
+  }
+
+  if(!markerByHex.size) return;
+
+  // 2. Glide all visible aircraft (batched single redraw in Canvas mode; CSS-glided in DOM mode)
+  const bounds = map.getBounds().pad(0.15);
+  if(_canvasMode){
+    let moved = false;
+    for(const m of markerByHex.values()){
+      const a = m._acData || (m.options && m.options.ac);
+      const pos = _extrapolatePos(a, nowMs);
+      if(!pos) continue;
+      a.latitude = pos[0];
+      a.longitude = pos[1];
+      if(!bounds.contains(pos)) continue;
+      m._latlng = L.latLng(pos[0], pos[1]);
+      if(m._project) m._project();
+      moved = true;
+    }
+    if(moved && canvasRenderer && canvasRenderer._redraw){
+      canvasRenderer._redraw();
+    }
+  } else {
+    for(const m of markerByHex.values()){
+      const a = m._acData;
+      const pos = _extrapolatePos(a, nowMs);
+      if(!pos) continue;
+      a.latitude = pos[0];
+      a.longitude = pos[1];
+      if(bounds.contains(pos)) m.setLatLng(pos);
+    }
+  }
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
 // Boot
 // ═══════════════════════════════════════════════════════════════════════════
 async function init(){
@@ -1950,6 +2079,7 @@ async function init(){
     loadAlerts(),
   ]);
   connectStream();
+  setInterval(_glideTick, 1000);
   // Automatic HTTP fallback timers — idle whenever _sseConnected is true
   setInterval(() => { if(!_sseConnected) refresh(); }, 30000);
   setInterval(() => { if(!_sseConnected) pollAlerts(); }, 15000);

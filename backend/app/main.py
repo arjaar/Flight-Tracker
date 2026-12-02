@@ -1053,6 +1053,138 @@ async def world(limit: int = Query(3000, ge=1, le=20000)):
     ac = normalized[:limit]
     return {**snap, "aircraft": ac, "returned": len(ac)}
 
+_BOUNDS_CACHE: dict[str, tuple[float, dict]] = {}
+_BOUNDS_TTL = 5.0
+
+
+async def _fetch_fr24_box(north: float, south: float, west: float, east: float, limit: int = 1500) -> list[dict]:
+    """Fetch live FR24 aircraft for an arbitrary lat/lon bounding box."""
+    n = max(-90.0, min(90.0, north))
+    s = max(-90.0, min(90.0, south))
+    w = max(-180.0, min(180.0, west))
+    e = max(-180.0, min(180.0, east))
+    if n <= s or e <= w:
+        return []
+    bounds = f"{n:.3f},{s:.3f},{w:.3f},{e:.3f}"
+    try:
+        resp = await app.state.http.get(
+            "https://data-cloud.flightradar24.com/zones/fcgi/feed.js",
+            params={
+                "bounds": bounds,
+                "faa": "1",
+                "satellite": "1",
+                "mlat": "1",
+                "flarm": "1",
+                "adsb": "1",
+                "gnd": "1",
+                "air": "1",
+                "vehicles": "0",
+                "estimated": "1",
+                "maxage": "14400",
+                "gliders": "1",
+                "stats": "0",
+            },
+            headers=_FR24_HEADERS,
+            timeout=2.8,
+        )
+        if resp.status_code != 200:
+            return []
+        data = resp.json() or {}
+    except (httpx.HTTPError, ValueError):
+        return []
+
+    out: list[dict] = []
+    for k, v in data.items():
+        if not isinstance(v, list) or len(v) < 17:
+            continue
+        hx = str(v[0] or "").strip().lower()
+        lat_f = finite_number(v[1])
+        lon_f = finite_number(v[2])
+        if not hx or lat_f is None or lon_f is None:
+            continue
+        alt_f = finite_number(v[4])
+        spd_f = finite_number(v[5])
+        trk_f = finite_number(v[3])
+        vrate_f = finite_number(v[15])
+        on_gnd = bool(v[14]) or (alt_f is not None and alt_f <= 50 and (spd_f or 0) < 40)
+        cs = str(v[16] or v[13] or "").strip().upper() or None
+        raw = {
+            "hex": hx,
+            "lat": lat_f,
+            "lon": lon_f,
+            "alt_baro": "ground" if on_gnd else alt_f,
+            "gs": spd_f,
+            "track": trk_f,
+            "baro_rate": vrate_f,
+            "squawk": str(v[6]).strip() if v[6] else None,
+            "flight": cs,
+            "r": str(v[9]).strip().upper() if v[9] else None,
+            "t": str(v[8]).strip().upper() if v[8] else None,
+            "on_ground": on_gnd,
+            "seen_pos_s": 5.0,
+        }
+        norm = normalize_aircraft(raw)
+        norm["airline"] = airline_from_callsign(norm.get("callsign"))
+        out.append(norm)
+        if len(out) >= limit:
+            break
+    return out
+
+
+@app.get("/api/radar/bounds")
+async def radar_bounds(
+    north: float = Query(ge=-90, le=90),
+    south: float = Query(ge=-90, le=90),
+    west:  float = Query(ge=-180, le=180),
+    east:  float = Query(ge=-180, le=180),
+    limit: int   = Query(1500, ge=1, le=5000),
+):
+    """Live FR24 + in-memory ADS-B merge for the visible Global map viewport (zoom >= 6)."""
+    key = f"{round(north,1)}:{round(south,1)}:{round(west,1)}:{round(east,1)}"
+    now_m = time.monotonic()
+    hit = _BOUNDS_CACHE.get(key)
+    if hit and (now_m - hit[0]) <= _BOUNDS_TTL:
+        return hit[1]
+
+    fr24 = await _fetch_fr24_box(north, south, west, east, limit=limit)
+    by_hex: dict[str, dict] = {a["hex"]: a for a in fr24 if a.get("hex")}
+
+    with _CACHE_LOCK:
+        pools = []
+        if _WORLD_CACHE:
+            pools.append(_WORLD_CACHE[1].get("aircraft") or [])
+        for _, snap in _NEARBY_CACHE.values():
+            pools.append(snap.get("aircraft") or [])
+
+    for pool in pools:
+        for a in pool:
+            hx = a.get("hex")
+            la, lo = a.get("latitude"), a.get("longitude")
+            if not hx or la is None or lo is None:
+                continue
+            if south <= la <= north and west <= lo <= east:
+                if hx not in by_hex:
+                    by_hex[hx] = a
+                elif a.get("military"):
+                    merged = dict(by_hex[hx])
+                    merged["military"] = True
+                    by_hex[hx] = merged
+
+    ac_list = list(by_hex.values())[:limit]
+    snap = {
+        "count": len(ac_list),
+        "aircraft": ac_list,
+        "source": "fr24_viewport",
+        "updated_at": now_utc().isoformat(),
+    }
+    _BOUNDS_CACHE[key] = (now_m, snap)
+    if len(_BOUNDS_CACHE) > 32:
+        oldest = sorted(_BOUNDS_CACHE.items(), key=lambda kv: kv[1][0])[:16]
+        for k, _ in oldest:
+            _BOUNDS_CACHE.pop(k, None)
+    return snap
+
+
 @app.get("/api/radar/local")
 def radar_local(location_id: Optional[int] = None):
     """Instant local radar from collector snapshot (no FreeFlight round-trip)."""
@@ -1235,6 +1367,166 @@ def _get_nearby_cache_flex(lat: float, lon: float, r: float) -> Optional[dict]:
 _FF_SEM = asyncio.Semaphore(2)
 _AL_LOCK = asyncio.Lock()
 _AL_LAST_TS = 0.0
+_FR24_HEADERS = {
+    "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36",
+    "Accept": "application/json",
+}
+
+
+async def _fetch_fr24_bounds(lat: float, lon: float, r_nm: float) -> list[dict]:
+    """Fetch live aircraft from Flightradar24 zone feed (includes MLAT + satellite + dense regional coverage)."""
+    dlat = r_nm / 60.0
+    dlon = r_nm / (60.0 * max(math.cos(math.radians(lat)), 0.15))
+    north = min(90.0, lat + dlat)
+    south = max(-90.0, lat - dlat)
+    west = max(-180.0, lon - dlon)
+    east = min(180.0, lon + dlon)
+    bounds = f"{north:.3f},{south:.3f},{west:.3f},{east:.3f}"
+    try:
+        resp = await app.state.http.get(
+            "https://data-cloud.flightradar24.com/zones/fcgi/feed.js",
+            params={
+                "bounds": bounds,
+                "faa": "1",
+                "satellite": "1",
+                "mlat": "1",
+                "flarm": "1",
+                "adsb": "1",
+                "gnd": "1",
+                "air": "1",
+                "vehicles": "0",
+                "estimated": "1",
+                "maxage": "14400",
+                "gliders": "1",
+                "stats": "0",
+            },
+            headers=_FR24_HEADERS,
+            timeout=2.8,
+        )
+        if resp.status_code != 200:
+            return []
+        data = resp.json() or {}
+    except (httpx.HTTPError, ValueError):
+        return []
+
+    out: list[dict] = []
+    for k, v in data.items():
+        if not isinstance(v, list) or len(v) < 17:
+            continue
+        hx = str(v[0] or "").strip().lower()
+        lat_f = finite_number(v[1])
+        lon_f = finite_number(v[2])
+        if not hx or lat_f is None or lon_f is None:
+            continue
+        if haversine_nm(lat, lon, lat_f, lon_f) > r_nm:
+            continue
+        alt_f = finite_number(v[4])
+        spd_f = finite_number(v[5])
+        trk_f = finite_number(v[3])
+        vrate_f = finite_number(v[15])
+        on_gnd = bool(v[14]) or (alt_f is not None and alt_f <= 50 and (spd_f or 0) < 40)
+        cs = str(v[16] or v[13] or "").strip().upper() or None
+        out.append({
+            "hex": hx,
+            "lat": lat_f,
+            "lon": lon_f,
+            "alt_baro": "ground" if on_gnd else alt_f,
+            "gs": spd_f,
+            "track": trk_f,
+            "baro_rate": vrate_f,
+            "squawk": str(v[6]).strip() if v[6] else None,
+            "flight": cs,
+            "r": str(v[9]).strip().upper() if v[9] else None,
+            "t": str(v[8]).strip().upper() if v[8] else None,
+            "on_ground": on_gnd,
+            "seen_pos_s": 5.0,
+        })
+    return out
+
+
+async def _fetch_nearby_merged(lat: float, lon: float, r: float, background: bool = False) -> list[dict]:
+    """Merge FR24 zone feed + airplanes.live + adsb.lol + hedged FreeFlight for full coverage."""
+    global _AL_LAST_TS
+    dist = int(min(r, 250))
+
+    async def _ff():
+        if time.monotonic() < _FF_OPEN_UNTIL:
+            return []
+        async with _FF_SEM:
+            res = rows_from_payload(
+                await fetch_json(app.state.http, "/v1/flights/nearby", {"lat": lat, "lon": lon, "radius_nm": r}, timeout=2.2)
+            )
+            await asyncio.sleep(0.25)
+            return res
+
+    async def _al():
+        global _AL_LAST_TS
+        if background:
+            async with _AL_LOCK:
+                wait = 1.15 - (time.monotonic() - _AL_LAST_TS)
+                if wait > 0:
+                    await asyncio.sleep(wait)
+                _AL_LAST_TS = time.monotonic()
+        try:
+            resp = await app.state.http.get(
+                f"https://api.airplanes.live/v2/point/{lat:.4f}/{lon:.4f}/{dist}",
+                timeout=2.5,
+            )
+            _AL_LAST_TS = time.monotonic()
+            if resp.status_code == 200:
+                return rows_from_payload(resp.json())
+        except (httpx.HTTPError, ValueError):
+            pass
+        return []
+
+    async def _lol():
+        try:
+            b = await app.state.http.get(
+                f"https://api.adsb.lol/v2/point/{lat:.4f}/{lon:.4f}/{dist}",
+                timeout=2.5,
+            )
+            if b.status_code == 200:
+                return rows_from_payload(b.json())
+        except (httpx.HTTPError, ValueError):
+            pass
+        return []
+
+    ff_task = asyncio.create_task(_ff())
+    fr24_rows, al_rows, lol_rows = await asyncio.gather(
+        _fetch_fr24_bounds(lat, lon, r),
+        _al(),
+        _lol(),
+    )
+
+    if ff_task.done():
+        ff_rows = ff_task.result()
+    elif fr24_rows or al_rows or lol_rows:
+        try:
+            ff_rows = await asyncio.wait_for(ff_task, timeout=0.5)
+        except asyncio.TimeoutError:
+            ff_task.cancel()
+            ff_rows = []
+    else:
+        ff_rows = await ff_task
+
+    # Merge by hex: FR24 provides complete baseline coverage (including satellite/MLAT),
+    # then live ADS-B feeds (airplanes.live, adsb.lol, FreeFlight) enrich fresher telemetry on top.
+    by_hex: dict[str, dict] = {}
+    for raw in fr24_rows + lol_rows + al_rows + ff_rows:
+        hx = str(raw.get("hex") or raw.get("icao24") or "").strip().lower()
+        if not hx:
+            continue
+        prev = by_hex.get(hx)
+        if not prev:
+            by_hex[hx] = raw
+        else:
+            prev_age = prev.get("seen_pos_s", prev.get("seen_pos")) or 999
+            curr_age = raw.get("seen_pos_s", raw.get("seen_pos")) or 999
+            newer, older = (raw, prev) if curr_age <= prev_age else (prev, raw)
+            merged = dict(older)
+            merged.update({k: v for k, v in newer.items() if v is not None})
+            by_hex[hx] = merged
+    return list(by_hex.values())
 
 
 async def _fetch_nearby_merged(lat: float, lon: float, r: float, background: bool = False) -> list[dict]:
