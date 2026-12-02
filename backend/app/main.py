@@ -1666,11 +1666,13 @@ async def search_aircraft(q: str):
     return {"aircraft": [normalize_aircraft(x) for x in rows]}
 
 @app.get("/api/aircraft/{hex_id}/live")
-async def aircraft_live(hex_id: str):
-    """Live telemetry for one hex — FreeFlight with instant airplanes.live fallback."""
-    hx = hex_id.strip().lower()
-    if not hx or len(hx) > 16 or any(c in hx for c in ("/", "\\", "?", "#")):
-        raise HTTPException(422, "Invalid ICAO hex")
+async def _fetch_live_hex(hx: str) -> Optional[dict]:
+    """Fetch live single-aircraft telemetry with a 1.5s micro-cache."""
+    now_m = time.monotonic()
+    hit = _LIVE_HEX_CACHE.get(hx)
+    if hit and (now_m - hit[0]) < 1.5:
+        return hit[1]
+
     payload = await fetch_json(app.state.http, f"/v1/aircraft/{hx}", timeout=1.5)
     rows = rows_from_payload(payload)
     if not rows:
@@ -1681,8 +1683,136 @@ async def aircraft_live(hex_id: str):
         except (httpx.HTTPError, ValueError):
             pass
     if not rows:
+        return None
+    norm = normalize_aircraft(rows[0])
+    _LIVE_HEX_CACHE[hx] = (now_m, norm)
+    if len(_LIVE_HEX_CACHE) > 128:
+        _LIVE_HEX_CACHE.clear()
+    return norm
+
+
+@app.get("/api/aircraft/{hex_id}/live")
+async def aircraft_live(hex_id: str):
+    """Live telemetry for one hex (HTTP fallback when SSE is inactive)."""
+    hx = hex_id.strip().lower()
+    if not hx or len(hx) > 16 or any(c in hx for c in ("/", "\\", "?", "#")):
+        raise HTTPException(422, "Invalid ICAO hex")
+    norm = await _fetch_live_hex(hx)
+    if not norm:
         raise HTTPException(404, "Aircraft not found")
-    return normalize_aircraft(rows[0])
+    return norm
+
+
+@app.get("/api/stream")
+async def radar_stream(
+    request: Request,
+    mode: str = Query("world"),
+    code: Optional[str] = Query(None),
+    location_id: Optional[int] = Query(None),
+    lat: Optional[float] = Query(None),
+    lon: Optional[float] = Query(None),
+    radius_nm: float = Query(50, ge=1, le=500),
+    hex: Optional[str] = Query(None),
+):
+    """Persistent SSE stream for live radar snapshots, selected-aircraft telemetry, and squawk alerts."""
+    hx = hex.strip().lower() if hex else None
+    if hx and (len(hx) > 16 or any(c in hx for c in ("/", "\\", "?", "#"))):
+        hx = None
+
+    ap_code = code.strip().upper() if code else None
+    t_lat, t_lon, t_name = lat, lon, ap_code
+    if mode == "airport" and ap_code:
+        def _lookup_ap():
+            with Session() as db:
+                ap = db.scalar(select(Airport).where(Airport.code == ap_code))
+                if ap and ap.latitude is not None:
+                    return ap.latitude, ap.longitude, ap.name
+            return None, None, None
+
+        t_lat, t_lon, t_name = await asyncio.to_thread(_lookup_ap)
+        if t_lat is None:
+            t_lat, t_lon, t_name = resolve_airport_coords(ap_code)
+
+    r_eff = _effective_radius_nm(radius_nm)
+    target_key = _nearby_key(t_lat, t_lon, r_eff) if (t_lat is not None and t_lon is not None) else None
+
+    async def event_gen():
+        q: asyncio.Queue = asyncio.Queue(maxsize=24)
+        _SSE_SUBS.add(q)
+        last_hex_ts = 0.0
+        last_radar_ts = time.monotonic()
+        last_ping_ts = time.monotonic()
+        try:
+            yield ": connected\n\n"
+
+            if hx:
+                live = await _fetch_live_hex(hx)
+                last_hex_ts = time.monotonic()
+                if live:
+                    yield f"event: selected\ndata: {_sse_dumps(live)}\n\n"
+
+            while not await request.is_disconnected():
+                wait_s = 1.9 if hx else 10.0
+                try:
+                    ev_type, ev_data = await asyncio.wait_for(q.get(), timeout=wait_s)
+                    if ev_type == "alert":
+                        yield f"event: alert\ndata: {_sse_dumps(ev_data)}\n\n"
+                    elif ev_type == "world" and mode == "world":
+                        last_radar_ts = time.monotonic()
+                        yield f"event: radar_refresh\ndata: {_sse_dumps(ev_data)}\n\n"
+                    elif ev_type == "local" and mode == "local":
+                        if location_id is None or ev_data.get("location_id") == location_id:
+                            snap = ev_data["snapshot"]
+                            last_radar_ts = time.monotonic()
+                            if snap.get("count", 0) <= 400:
+                                yield f"event: radar\ndata: {_sse_dumps(snap)}\n\n"
+                            else:
+                                yield "event: radar_refresh\ndata: {}\n\n"
+                    elif ev_type == "nearby" and target_key and ev_data.get("key") == target_key:
+                        if mode in ("airport", "me", "local"):
+                            snap = dict(ev_data["snapshot"])
+                            if ap_code:
+                                snap["airport"] = ap_code
+                                snap["name"] = t_name
+                            last_radar_ts = time.monotonic()
+                            if snap.get("count", 0) <= 400:
+                                yield f"event: radar\ndata: {_sse_dumps(snap)}\n\n"
+                            else:
+                                yield "event: radar_refresh\ndata: {}\n\n"
+                except asyncio.TimeoutError:
+                    pass
+
+                now_m = time.monotonic()
+
+                if hx and (now_m - last_hex_ts) >= 1.9:
+                    live = await _fetch_live_hex(hx)
+                    last_hex_ts = time.monotonic()
+                    if live:
+                        yield f"event: selected\ndata: {_sse_dumps(live)}\n\n"
+
+                if mode in ("airport", "me") and t_lat is not None and t_lon is not None:
+                    if (now_m - last_radar_ts) >= max(LOCAL_POLL_SECONDS, 15):
+                        last_radar_ts = now_m
+                        rows = await _fetch_nearby_merged(t_lat, t_lon, r_eff, background=True)
+                        if rows:
+                            snap = _snapshot_from_rows(rows, t_lat, t_lon, r_eff, t_name or ap_code or "")
+                            _put_nearby_cache(t_lat, t_lon, r_eff, snap)
+
+                if (now_m - last_ping_ts) >= 15.0:
+                    last_ping_ts = now_m
+                    yield ": keepalive\n\n"
+        finally:
+            _SSE_SUBS.discard(q)
+
+    return StreamingResponse(
+        event_gen(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
 
 _PHOTO_CACHE: dict[str, tuple[float, dict]] = {}
 _PHOTO_TTL_SECONDS = 21600  # 6 hours
@@ -1935,6 +2065,7 @@ def _parse_route_payload(route_data) -> dict:
         return empty
     origin_code, dest_code = codes[0], codes[-1]
     airports = route_data.get("_airports") or []
+    
 
     def _name(code):
         match = next((a for a in airports if a.get("iata") == code or a.get("icao") == code), None)
