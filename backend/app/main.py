@@ -893,6 +893,61 @@ def render_eink(loc):
 # ──────────────────────────────────────────────────────────────────────────────
 # Prune
 # ──────────────────────────────────────────────────────────────────────────────
+
+
+def _prune_photo_cache():
+    """Remove cached aircraft photos older than PHOTO_CACHE_DAYS or exceeding PHOTO_CACHE_MAX_FILES."""
+    max_days = int(os.getenv("PHOTO_CACHE_DAYS", "30"))
+    max_files = int(os.getenv("PHOTO_CACHE_MAX_FILES", "5000"))
+
+    photo_dir = globals().get("PHOTO_DIR")
+    if photo_dir is None:
+        base_img = globals().get("IMAGES_DIR")
+        if base_img is not None:
+            photo_dir = Path(base_img) / "photos"
+        else:
+            photo_dir = Path(os.getenv("DATA_DIR", "/app/data")) / "images" / "photos"
+    else:
+        photo_dir = Path(photo_dir)
+
+    if not photo_dir.exists() or not photo_dir.is_dir():
+        return
+
+    cutoff = time.time() - (max_days * 86400)
+    kept: list[tuple[float, Path]] = []
+    removed = 0
+
+    try:
+        for entry in photo_dir.iterdir():
+            if not entry.is_file():
+                continue
+            try:
+                mtime = entry.stat().st_mtime
+                if mtime < cutoff:
+                    entry.unlink(missing_ok=True)
+                    removed += 1
+                else:
+                    kept.append((mtime, entry))
+            except OSError:
+                continue
+
+        if len(kept) > max_files:
+            kept.sort(key=lambda item: item[0])
+            excess = len(kept) - max_files
+            for _, old_path in kept[:excess]:
+                try:
+                    old_path.unlink(missing_ok=True)
+                    removed += 1
+                except OSError:
+                    continue
+    except OSError as exc:
+        print(f"Photo cache prune error: {exc}")
+        return
+
+    if removed:
+        print(f"Pruned {removed} expired cached aircraft photo(s) from {photo_dir}")
+
+
 def prune_retained_data():
     cutoff = now_utc() - timedelta(days=max(1, RETENTION_DAYS))
     with Session() as db:
@@ -905,6 +960,7 @@ def prune_retained_data():
         )
         db.query(Aircraft).filter(Aircraft.hex.in_(stale)).delete(synchronize_session=False)
         db.commit()
+    _prune_photo_cache()
 
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -2317,6 +2373,34 @@ def _parse_route_payload(route_data) -> dict:
         "route": f"{origin_code}–{dest_code}",
     }
 
+_AIRPORT_COMPACT_CACHE: Optional[dict] = None
+
+
+@app.get("/api/airports/index")
+def airports_compact_index():
+    """Compact IATA airport index for 0ms client-side autocomplete (cached in browser localStorage)."""
+    global _AIRPORT_COMPACT_CACHE
+    if _AIRPORT_COMPACT_CACHE is None:
+        _ensure_airport_index()
+        rows = [
+            [
+                ap.get("icao") or "",
+                ap.get("iata") or "",
+                ap.get("name") or "",
+                ap.get("city") or "",
+                ap.get("country") or "",
+                round(ap["latitude"], 4) if ap.get("latitude") is not None else None,
+                round(ap["longitude"], 4) if ap.get("longitude") is not None else None,
+            ]
+            for ap in (_AIRPORT_SEARCH_INDEX or [])
+            if ap.get("iata")
+        ]
+        _AIRPORT_COMPACT_CACHE = {"count": len(rows), "rows": rows}
+    return JSONResponse(
+        content=_AIRPORT_COMPACT_CACHE,
+        headers={"Cache-Control": "public, max-age=86400"},
+    )
+
 @app.get("/api/airports/search")
 def search_airports(q: str = Query(..., min_length=1, max_length=40), limit: int = Query(12, ge=1, le=30)):
     """Autocomplete for ICAO/IATA/name (airportsdata, local — no network)."""
@@ -2739,6 +2823,177 @@ async def aircraft_photo_file(hex_id: str, reg: Optional[str] = None):
         path, media_type="image/jpeg",
         headers={"Cache-Control": "public, max-age=86400"},
     )
+
+_TRAIL_CACHE: dict[str, tuple[float, dict]] = {}
+_TRAIL_TTL = 30.0
+
+
+def _lookup_pos_in_ram(hx: str) -> tuple[Optional[float], Optional[float], Optional[str]]:
+    """Find an aircraft's last known lat/lon/callsign in RAM caches if not passed by client."""
+    with _CACHE_LOCK:
+        pools = []
+        for _, snap in _NEARBY_CACHE.values():
+            pools.append(snap.get("aircraft") or [])
+        if _WORLD_CACHE:
+            pools.append(_WORLD_CACHE[1].get("aircraft") or [])
+    for pool in pools:
+        for a in pool:
+            if str(a.get("hex") or "").lower() == hx:
+                return a.get("latitude"), a.get("longitude"), a.get("callsign")
+    return None, None, None
+
+
+async def _resolve_fr24_flight_id(
+    hx: str,
+    lat: Optional[float],
+    lon: Optional[float],
+    callsign: Optional[str],
+) -> Optional[str]:
+    """Resolve Flightradar24's internal flight ID for a live aircraft via a tight bounding box."""
+    if hx.startswith("fr24-"):
+        return hx[5:]
+    if lat is None or lon is None:
+        lat, lon, ram_cs = _lookup_pos_in_ram(hx)
+        callsign = callsign or ram_cs
+    if lat is None or lon is None:
+        return None
+
+    n = min(90.0, lat + 0.65)
+    s = max(-90.0, lat - 0.65)
+    w = max(-180.0, lon - 0.85)
+    e = min(180.0, lon + 0.85)
+    bounds = f"{n:.3f},{s:.3f},{w:.3f},{e:.3f}"
+    url = (
+        f"https://data-cloud.flightradar24.com/zones/fcgi/feed.js"
+        f"?bounds={bounds}&faa=1&satellite=1&mlat=1&flarm=1&adsb=1"
+        f"&gnd=1&air=1&vehicles=0&estimated=1&maxage=14400&gliders=1&stats=0"
+    )
+    try:
+        resp = await app.state.http.get(url, headers=_FR24_HEADERS, timeout=3.5)
+        if resp.status_code != 200:
+            return None
+        data = resp.json() or {}
+    except (httpx.HTTPError, ValueError):
+        return None
+
+    cs_target = (callsign or "").strip().upper()
+    cs_match: Optional[str] = None
+    for k, v in data.items():
+        if not isinstance(v, list) or len(v) < 6:
+            continue
+        v_hx = str(v[0] or "").strip().lower()
+        if v_hx and v_hx == hx:
+            return str(k)
+        if cs_target:
+            v_cs = str((v[16] if len(v) > 16 and v[16] else (v[13] if len(v) > 13 else "")) or "").strip().upper()
+            if v_cs == cs_target:
+                cs_match = str(k)
+    return cs_match
+
+
+def _parse_fr24_airport(ap: Optional[dict]) -> Optional[dict]:
+    if not isinstance(ap, dict):
+        return None
+    code_d = ap.get("code") or {}
+    pos_d = ap.get("position") or {}
+    code = (code_d.get("iata") or code_d.get("icao") or "").strip().upper() or None
+    lat_f = finite_number(pos_d.get("latitude"))
+    lon_f = finite_number(pos_d.get("longitude"))
+    if not code and (lat_f is None or lon_f is None):
+        return None
+    return {
+        "code": code,
+        "name": ap.get("name") or code,
+        "lat": lat_f,
+        "lon": lon_f,
+    }
+
+
+def _db_history_points(hx: str, hours: int) -> list[dict]:
+    cutoff = now_utc() - timedelta(hours=hours)
+    with Session() as db:
+        rows = db.scalars(
+            select(Observation)
+            .where(Observation.hex == hx, Observation.observed_at >= cutoff)
+            .order_by(Observation.observed_at.asc())
+        ).all()
+        return [
+            {"lat": r.latitude, "lon": r.longitude, "alt": r.altitude_ft}
+            for r in rows
+            if r.latitude is not None and r.longitude is not None
+        ]
+
+
+@app.get("/api/aircraft/{hex_id}/trail")
+async def aircraft_full_trail(
+    hex_id: str,
+    lat: Optional[float] = Query(None),
+    lon: Optional[float] = Query(None),
+    callsign: Optional[str] = Query(None),
+    hours: int = Query(12, ge=1, le=72),
+):
+    """Full flown track from takeoff + origin/destination coords via FR24 clickhandler, with DB history fallback."""
+    hx = hex_id.strip().lower()
+    if not hx or len(hx) > 24 or any(c in hx for c in ("/", "\\", "?", "#")):
+        raise HTTPException(422, "Invalid ICAO hex")
+
+    now_m = time.monotonic()
+    hit = _TRAIL_CACHE.get(hx)
+    if hit and (now_m - hit[0]) <= _TRAIL_TTL:
+        return hit[1]
+
+    points: list[dict] = []
+    origin: Optional[dict] = None
+    destination: Optional[dict] = None
+    source = "db"
+
+    fr24_id = await _resolve_fr24_flight_id(hx, lat, lon, callsign)
+    if fr24_id:
+        try:
+            r = await app.state.http.get(
+                f"https://data-live.flightradar24.com/clickhandler/?version=1.5&flight={fr24_id}",
+                headers=_FR24_HEADERS,
+                timeout=4.0,
+            )
+            if r.status_code == 200:
+                payload = r.json() or {}
+                ap = payload.get("airport") or {}
+                origin = _parse_fr24_airport(ap.get("origin"))
+                destination = _parse_fr24_airport(ap.get("destination"))
+                raw_trail = payload.get("trail") or []
+                # FR24 returns newest -> oldest; reverse to chronological order
+                for pt in reversed(raw_trail):
+                    la = finite_number(pt.get("lat"))
+                    lo = finite_number(pt.get("lng"))
+                    if la is None or lo is None:
+                        continue
+                    points.append({
+                        "lat": la,
+                        "lon": lo,
+                        "alt": finite_number(pt.get("alt")),
+                    })
+                if len(points) >= 2:
+                    source = "fr24"
+        except (httpx.HTTPError, ValueError):
+            pass
+
+    if len(points) < 2:
+        points = await asyncio.to_thread(_db_history_points, hx, hours)
+        source = "db"
+
+    result = {
+        "hex": hx,
+        "source": source,
+        "points": points,
+        "origin": origin,
+        "destination": destination,
+    }
+    _TRAIL_CACHE[hx] = (now_m, result)
+    if len(_TRAIL_CACHE) > 128:
+        oldest = sorted(_TRAIL_CACHE.items(), key=lambda kv: kv[1][0])[:64]
+        for k, _ in oldest:
+            _TRAIL_CACHE.pop(k, None)
+    return result
 
 @app.get("/api/aircraft/{hex_id}/history")
 def aircraft_history(hex_id: str, hours: int = 24):

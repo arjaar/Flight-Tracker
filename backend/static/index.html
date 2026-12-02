@@ -215,6 +215,17 @@ button:hover,.btn:hover{border-color:var(--accent);background:#1a3348}
   margin-top:4px;padding:1px 8px;border-radius:5px;background:#fff;color:#0a1a33;
   font:800 14px/1.2 "Barlow Condensed",sans-serif;letter-spacing:.06em;box-shadow:0 2px 6px rgba(0,0,0,.6);
 }
+.rt-pin{
+  display:inline-flex;align-items:center;gap:4px;padding:2px 7px;border-radius:999px;
+  background:rgba(10,20,36,.92);border:1.5px solid var(--accent);color:#fff;
+  font:700 12px/1.1 "Barlow Condensed",sans-serif;letter-spacing:.06em;
+  box-shadow:0 2px 8px rgba(0,0,0,.65);white-space:nowrap;
+}
+.rt-pin.orig{border-color:#3dcf8e}
+.rt-pin.dest{border-color:#f0c014}
+.rt-dot{width:7px;height:7px;border-radius:50%;display:inline-block}
+.rt-pin.orig .rt-dot{background:#3dcf8e}
+.rt-pin.dest .rt-dot{background:#f0c014}
 @keyframes ap-pulse{
   0%{box-shadow:0 0 0 0 rgba(29,111,255,.6),0 0 22px 6px rgba(29,111,255,.85)}
   100%{box-shadow:0 0 0 22px rgba(29,111,255,0),0 0 22px 6px rgba(29,111,255,.85)}
@@ -630,31 +641,129 @@ function routeTipLine(r){
   return `<div class="fr-route">${r.origin||'—'} → ${r.destination||'—'}</div>`;
 }
 
-// Airport autocomplete
+// Airport autocomplete (Point 5 of 5: 0ms localStorage + RAM cache with backend fallback)
+const _AP_IDX_KEY = 'fr_ap_idx_v1';
+const _AP_IDX_TTL_MS = 7 * 24 * 3600 * 1000;
+let _airportIndex = null;       // Array of {icao, iata, name, city, country, latitude, longitude, _u}
+let _airportIndexLoading = false;
+
+function _hydrateAirportIndex(compact){
+  if(!Array.isArray(compact)) return null;
+  return compact.map(r => {
+    const icao = r[0] || '';
+    const iata = r[1] || '';
+    const name = r[2] || '';
+    const city = r[3] || '';
+    const country = r[4] || '';
+    return {
+      icao: icao || null,
+      iata: iata || null,
+      name,
+      city,
+      country,
+      latitude: r[5] != null ? r[5] : null,
+      longitude: r[6] != null ? r[6] : null,
+      _icao: icao.toUpperCase(),
+      _iata: iata.toUpperCase(),
+      _name: name.toUpperCase(),
+      _city: city.toUpperCase(),
+    };
+  });
+}
+
+async function loadAirportIndex(){
+  if(_airportIndex || _airportIndexLoading) return;
+  _airportIndexLoading = true;
+  try{
+    const raw = localStorage.getItem(_AP_IDX_KEY);
+    if(raw){
+      const parsed = JSON.parse(raw);
+      if(parsed && parsed.ts && (Date.now() - parsed.ts) < _AP_IDX_TTL_MS && Array.isArray(parsed.rows) && parsed.rows.length){
+        _airportIndex = _hydrateAirportIndex(parsed.rows);
+        return;
+      }
+    }
+  }catch(_){}
+  try{
+    const data = await api('/api/airports/index');
+    if(data && Array.isArray(data.rows) && data.rows.length){
+      _airportIndex = _hydrateAirportIndex(data.rows);
+      try{
+        localStorage.setItem(_AP_IDX_KEY, JSON.stringify({ts: Date.now(), rows: data.rows}));
+      }catch(_){ /* quota exceeded — keep in RAM only */ }
+    }
+  }catch(_){
+    /* fallback to /api/airports/search remains active */
+  }finally{
+    _airportIndexLoading = false;
+  }
+}
+
+function _matchLocalAirports(q, limit=10){
+  if(!_airportIndex) return [];
+  const qu = q.toUpperCase();
+  const scored = [];
+  for(const ap of _airportIndex){
+    let sc = 99;
+    if(ap._iata === qu || ap._icao === qu) sc = 0;
+    else if(ap._iata.startsWith(qu) || ap._icao.startsWith(qu)) sc = 1;
+    else if(ap._city.startsWith(qu) || ap._name.startsWith(qu)) sc = 2;
+    else if(ap._city.includes(qu) || ap._name.includes(qu)) sc = 3;
+    if(sc < 99) scored.push([sc, ap]);
+  }
+  scored.sort((a, b) => a[0] - b[0] || (a[1]._iata ? 0 : 1) - (b[1]._iata ? 0 : 1));
+  return scored.slice(0, limit).map(x => x[1]);
+}
+
+function _renderAirportDd(rows, input, dd, onPick){
+  _acActive = -1;
+  if(!rows.length){
+    dd.innerHTML = '<div class="ac-msg">No airports match</div>';
+    dd.classList.remove('hidden');
+    return;
+  }
+  dd.innerHTML = rows.map((ap,i)=>{
+    const code = ap.iata || ap.icao || '';
+    const label = [ap.icao, ap.iata].filter(Boolean).join(' / ');
+    const place = [ap.city, ap.country].filter(Boolean).join(', ');
+    return `<button type="button" data-i="${i}" data-code="${code}" data-icao="${ap.icao||''}" data-iata="${ap.iata||''}" data-name="${(ap.name||'').replace(/"/g,'&quot;')}" data-lat="${ap.latitude??''}" data-lon="${ap.longitude??''}">
+      <span class="ac-code">${label}</span><span class="ac-name">${ap.name||''}${place?' · '+place:''}</span>
+    </button>`;
+  }).join('');
+  dd.classList.remove('hidden');
+  dd.querySelectorAll('button').forEach(btn=>{
+    btn.onmousedown = e => { e.preventDefault(); pickAirport(btn, input, dd, onPick); };
+  });
+}
+
 function airportSuggest(input, ddId, onPick){
   clearTimeout(_acTimer);
   const q = input.value.trim();
   const dd = document.getElementById(ddId);
   if(q.length < 1){ dd.classList.add('hidden'); dd.innerHTML=''; return; }
+
+  // 1. Instant 0ms search from browser RAM / localStorage index
+  const localHits = _matchLocalAirports(q, 10);
+  if(localHits.length){
+    _renderAirportDd(localHits, input, dd, onPick);
+    if(localHits.length >= 5) return; // plenty of local hits — zero network call needed
+  }
+
+  // 2. Fallback to backend for rare ICAO-only strips or while index is still warming
   _acTimer = setTimeout(async ()=>{
     try{
       const data = await api(`/api/airports/search?q=${encodeURIComponent(q)}&limit=10`);
-      const rows = data.airports || [];
-      _acActive = -1;
-      if(!rows.length){ dd.innerHTML='<div class="ac-msg">No airports match</div>'; dd.classList.remove('hidden'); return; }
-      dd.innerHTML = rows.map((ap,i)=>{
-        const code = ap.iata || ap.icao || '';
-        const label = [ap.icao, ap.iata].filter(Boolean).join(' / ');
-        const place = [ap.city, ap.country].filter(Boolean).join(', ');
-        return `<button type="button" data-i="${i}" data-code="${code}" data-icao="${ap.icao||''}" data-iata="${ap.iata||''}" data-name="${(ap.name||'').replace(/"/g,'&quot;')}" data-lat="${ap.latitude??''}" data-lon="${ap.longitude??''}">
-          <span class="ac-code">${label}</span><span class="ac-name">${ap.name||''}${place?' · '+place:''}</span>
-        </button>`;
-      }).join('');
-      dd.classList.remove('hidden');
-      dd.querySelectorAll('button').forEach(btn=>{
-        btn.onmousedown = e => { e.preventDefault(); pickAirport(btn, input, dd, onPick); };
-      });
-    }catch(e){  // visible, not silent: stale image (404) or missing airportsdata shows up here
+      if(input.value.trim().toUpperCase() !== q.toUpperCase()) return;
+      const remote = data.airports || [];
+      const seen = new Set();
+      const merged = [];
+      for(const ap of [...localHits, ...remote]){
+        const k = (ap.icao || '') + '|' + (ap.iata || '');
+        if(!seen.has(k)){ seen.add(k); merged.push(ap); }
+      }
+      _renderAirportDd(merged.slice(0, 10), input, dd, onPick);
+    }catch(e){
+      if(localHits.length) return;
       dd.innerHTML = `<div class="ac-msg">Airport search failed: ${String(e.message||e).slice(0,80)}<br>Rebuild: docker compose up -d --build</div>`;
       dd.classList.remove('hidden');
     }
@@ -1236,6 +1345,7 @@ function closeFlightCard(){
   selected = null;
   _syncSelectedOverlay();
   if(prev) _restoreBaseMarker(prev);
+  _lastTrailData = null;
   trailLayer.clearLayers();
   document.getElementById('flight-card').classList.add('hidden');
   document.getElementById('flight-card').innerHTML = '';
@@ -1278,23 +1388,208 @@ function flightCardHtml(a, route, photoMeta){
     </div>`;
 }
 
-async function drawFlightTrail(hex, fit){
+// Great-circle arc points between two lat/lon coordinates (splits cleanly across antimeridian)
+function _gcArcSegments(lat1, lon1, lat2, lon2, steps=48){
+  const toRad = Math.PI / 180, toDeg = 180 / Math.PI;
+  const p1 = lat1 * toRad, l1 = lon1 * toRad;
+  const p2 = lat2 * toRad, l2 = lon2 * toRad;
+  const x1 = Math.cos(p1)*Math.cos(l1), y1 = Math.cos(p1)*Math.sin(l1), z1 = Math.sin(p1);
+  const x2 = Math.cos(p2)*Math.cos(l2), y2 = Math.cos(p2)*Math.sin(l2), z2 = Math.sin(p2);
+  const dot = Math.max(-1, Math.min(1, x1*x2 + y1*y2 + z1*z2));
+  const omega = Math.acos(dot);
+  const segs = [[]];
+  if(omega < 1e-6) return [[[lat1, lon1], [lat2, lon2]]];
+  const sinO = Math.sin(omega);
+  let prevLon = null;
+  for(let i = 0; i <= steps; i++){
+    const f = i / steps;
+    const a = Math.sin((1 - f) * omega) / sinO;
+    const b = Math.sin(f * omega) / sinO;
+    const x = a*x1 + b*x2, y = a*y1 + b*y2, z = a*z1 + b*z2;
+    const lat = Math.atan2(z, Math.hypot(x, y)) * toDeg;
+    const lon = Math.atan2(y, x) * toDeg;
+    if(prevLon != null && Math.abs(lon - prevLon) > 180){
+      segs.push([]);
+    }
+    segs[segs.length - 1].push([lat, lon]);
+    prevLon = lon;
+  }
+  return segs.filter(s => s.length >= 2);
+}
+
+// FR24-style altitude color ramp (ft): ground/low -> green/yellow -> cyan -> blue -> purple high cruise
+function _altColor(alt){
+  if(alt == null) return '#3db8ff';
+  const a = Number(alt);
+  if(a <= 2500)  return '#facc15';
+  if(a <= 10000) return '#3dcf8e';
+  if(a <= 22000) return '#38bdf8';
+  if(a <= 32000) return '#60a5fa';
+  return '#a855f7';
+}
+
+function _addRoutePin(lat, lon, code, name, kind){
+  if(lat == null || lon == null || !code) return;
+  const safe = String(code).replace(/[^A-Za-z0-9]/g, '');
+  const m = L.marker([lat, lon], {
+    zIndexOffset: 800,
+    icon: L.divIcon({
+      className: 'ap-div',
+      html: `<div class="rt-pin ${kind}"><span class="rt-dot"></span>${safe}</div>`,
+      iconSize: [54, 22],
+      iconAnchor: [27, 11],
+    }),
+  }).addTo(trailLayer);
+  if(name) m.bindTooltip(`${safe} · ${name}`, {direction: 'top', offset: [0, -10], className: 'fr-tip'});
+}
+
+function _splitAntimeridian(pts){
+  const segs = [[]];
+  for(const p of pts){
+    const cur = segs[segs.length - 1];
+    if(cur.length && Math.abs(p[1] - cur[cur.length - 1][1]) > 180) segs.push([]);
+    segs[segs.length - 1].push(p);
+  }
+  return segs.filter(s => s.length >= 2);
+}
+
+let _lastTrailData = null;
+
+function _renderTrailAndRoute(hex, trailData, routeData, fit){
+  if(!selected || (selected.hex || '').toLowerCase() !== (hex || '').toLowerCase()) return;
   trailLayer.clearLayers();
   const note = document.getElementById('trail-note');
-  try{
-    const h = await api(`/api/aircraft/${encodeURIComponent(hex)}/history?hours=12`);
-    const pts = (h||[]).filter(x => x.lat!=null && x.lon!=null).map(x => [x.lat, x.lon]);
-    if(pts.length >= 2){
-      const line = L.polyline(pts, {
-        color: '#c084fc', weight: 3, opacity: 0.9, dashArray: '6 10',
-      }).addTo(trailLayer);
-      if(fit) map.fitBounds(line.getBounds(), {padding: [40, 40], maxZoom: 10});
-      if(note) note.textContent = `Track: ${pts.length} points (stored history)`;
-    } else if(note){
+  const allPts = [];
+
+  // Resolve origin & destination coordinates (prefer FR24 trail metadata, fallback to /api/aircraft/route)
+  const orig = (trailData && trailData.origin && trailData.origin.lat != null)
+    ? trailData.origin
+    : (routeData && routeData.origin_lat != null ? {code: routeData.origin, name: routeData.origin_name, lat: routeData.origin_lat, lon: routeData.origin_lon} : null);
+  const dest = (trailData && trailData.destination && trailData.destination.lat != null)
+    ? trailData.destination
+    : (routeData && routeData.dest_lat != null ? {code: routeData.destination, name: routeData.destination_name, lat: routeData.dest_lat, lon: routeData.dest_lon} : null);
+
+  const rawPts = (trailData && Array.isArray(trailData.points)) ? trailData.points.filter(p => p.lat != null && p.lon != null) : [];
+  const curPos = (selected.latitude != null && selected.longitude != null) ? [selected.latitude, selected.longitude] : null;
+
+  // 1. Draw flown track (altitude-colored solid segments like FR24)
+  if(rawPts.length >= 2){
+    let run = [[rawPts[0].lat, rawPts[0].lon]];
+    let runCol = _altColor(rawPts[0].alt);
+    for(let i = 1; i < rawPts.length; i++){
+      const pt = [rawPts[i].lat, rawPts[i].lon];
+      const col = _altColor(rawPts[i].alt);
+      const wrap = Math.abs(pt[1] - run[run.length - 1][1]) > 180;
+      if(wrap || col !== runCol){
+        if(!wrap) run.push(pt);
+        if(run.length >= 2) L.polyline(run, {color: runCol, weight: 3, opacity: 0.95}).addTo(trailLayer);
+        run = [pt];
+        runCol = col;
+      } else {
+        run.push(pt);
+      }
+    }
+    if(run.length >= 2) L.polyline(run, {color: runCol, weight: 3, opacity: 0.95}).addTo(trailLayer);
+    rawPts.forEach(p => allPts.push([p.lat, p.lon]));
+  }
+
+  // 2. If origin is known and flown track starts far from origin (>25 NM) or has no track, bridge with dashed arc
+  const trackStart = rawPts.length ? [rawPts[0].lat, rawPts[0].lon] : curPos;
+  if(orig && trackStart && haversineNm(orig.lat, orig.lon, trackStart[0], trackStart[1]) > 25){
+    for(const seg of _gcArcSegments(orig.lat, orig.lon, trackStart[0], trackStart[1], 40)){
+      L.polyline(seg, {color: '#3dcf8e', weight: 2, opacity: 0.6, dashArray: '5 8'}).addTo(trailLayer);
+    }
+  }
+
+  // 3. Draw planned remaining great-circle route from aircraft to destination (dashed gold/white like FR24)
+  const trackEnd = curPos || (rawPts.length ? [rawPts[rawPts.length - 1].lat, rawPts[rawPts.length - 1].lon] : null);
+  if(dest && trackEnd && haversineNm(trackEnd[0], trackEnd[1], dest.lat, dest.lon) > 5){
+    for(const seg of _gcArcSegments(trackEnd[0], trackEnd[1], dest.lat, dest.lon, 48)){
+      L.polyline(seg, {color: '#f0c014', weight: 2, opacity: 0.75, dashArray: '6 8'}).addTo(trailLayer);
+    }
+  }
+
+  // 4. Origin & Destination pins
+  if(orig){
+    _addRoutePin(orig.lat, orig.lon, orig.code, orig.name, 'orig');
+    allPts.push([orig.lat, orig.lon]);
+  }
+  if(dest){
+    _addRoutePin(dest.lat, dest.lon, dest.code, dest.name, 'dest');
+    allPts.push([dest.lat, dest.lon]);
+  }
+  if(curPos) allPts.push(curPos);
+
+  if(fit && allPts.length >= 2){
+    map.fitBounds(L.latLngBounds(allPts), {padding: [48, 48], maxZoom: 9});
+  }
+
+  if(note){
+    const srcLbl = trailData && trailData.source === 'fr24' ? 'full flight track' : 'stored history';
+    if(rawPts.length >= 2){
+      note.textContent = `Track: ${rawPts.length} points (${srcLbl})`;
+    } else if(orig || dest){
+      note.textContent = 'Showing planned route arc (live track unavailable).';
+    } else {
       note.textContent = 'No trail yet — history builds while plane is in a watched zone.';
     }
+  }
+}
+
+async function drawFlightTrail(hex, fit){
+  const hx = (hex || '').toLowerCase();
+  if(!hx) return;
+  const note = document.getElementById('trail-note');
+  if(!fit) trailLayer.clearLayers();
+
+  // If clicking "Show trail" and we already loaded this aircraft's trail, just refit immediately
+  if(fit && _lastTrailData && _lastTrailData._hex === hx){
+    _renderTrailAndRoute(hx, _lastTrailData, _cachedRouteFor(selected), true);
+    return;
+  }
+
+  try{
+    const q = new URLSearchParams({hours: '12'});
+    if(selected && (selected.hex || '').toLowerCase() === hx){
+      if(selected.latitude != null) q.set('lat', selected.latitude);
+      if(selected.longitude != null) q.set('lon', selected.longitude);
+      if(selected.callsign) q.set('callsign', selected.callsign);
+    }
+    const data = await api(`/api/aircraft/${encodeURIComponent(hx)}/trail?${q}`);
+    data._hex = hx;
+    _lastTrailData = data;
+
+    // Backfill route strip on the flight card immediately if FR24 returned origin/destination
+    if(selected && (selected.hex || '').toLowerCase() === hx && (data.origin || data.destination)){
+      const rObj = {
+        origin: data.origin && data.origin.code || null,
+        destination: data.destination && data.destination.code || null,
+        origin_name: data.origin && data.origin.name || null,
+        destination_name: data.destination && data.destination.name || null,
+        origin_lat: data.origin && data.origin.lat != null ? data.origin.lat : null,
+        origin_lon: data.origin && data.origin.lon != null ? data.origin.lon : null,
+        dest_lat: data.destination && data.destination.lat != null ? data.destination.lat : null,
+        dest_lon: data.destination && data.destination.lon != null ? data.destination.lon : null,
+        route: (data.origin && data.destination) ? `${data.origin.code}–${data.destination.code}` : null,
+        _ts: Date.now(), _hex: selected.hex, _lat: selected.latitude ?? null, _lon: selected.longitude ?? null,
+      };
+      if(selected.callsign) routeCache.set(selected.callsign.trim().toUpperCase(), rObj);
+      const elR = document.getElementById('detail-route');
+      if(elR) elR.outerHTML = `<div id="detail-route">${routeStripHtml(rObj)}</div>`;
+    }
+
+    _renderTrailAndRoute(hx, data, _cachedRouteFor(selected), fit);
   }catch(_){
-    if(note) note.textContent = 'Trail unavailable.';
+    // Fallback to legacy DB history endpoint if backend hasn't been rebuilt yet
+    try{
+      const h = await api(`/api/aircraft/${encodeURIComponent(hx)}/history?hours=12`);
+      const pts = (h||[]).filter(x => x.lat!=null && x.lon!=null).map(x => ({lat: x.lat, lon: x.lon, alt: x.alt}));
+      const fallback = {_hex: hx, source: 'db', points: pts};
+      _lastTrailData = fallback;
+      _renderTrailAndRoute(hx, fallback, _cachedRouteFor(selected), fit);
+    }catch(__){
+      if(note) note.textContent = 'Trail unavailable.';
+    }
   }
 }
 
@@ -1319,6 +1614,10 @@ function selectAircraft(a){
     if(!selected || selected.hex !== a.hex) return;
     const el = document.getElementById('detail-route');
     if(el) el.outerHTML = `<div id="detail-route">${routeStripHtml(r)}</div>`;
+    const hx = (a.hex || '').toLowerCase();
+    if(_lastTrailData && _lastTrailData._hex === hx){
+      _renderTrailAndRoute(hx, _lastTrailData, r, false);
+    }
   });
   getAircraftPhoto(a.hex, a.registration).then(p => {
     if(!selected || selected.hex !== a.hex || !p) return;
@@ -2083,6 +2382,7 @@ async function init(){
     loadAlerts(),
   ]);
   connectStream();
+  loadAirportIndex();
   setInterval(_glideTick, 1000);
   // Automatic HTTP fallback timers — idle whenever _sseConnected is true
   setInterval(() => { if(!_sseConnected) refresh(); }, 30000);
